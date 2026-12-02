@@ -1,0 +1,137 @@
+{
+  "rev": 125,
+  "nodesExt": [
+    {
+      "nodeUUID": "de40b59e8b705b759d5533ab1ee73726",
+      "services": {
+        "capi": 8092,
+        "capiSSL": 18092,
+        "fts": 8094,
+        "ftsGRPC": 9130,
+        "ftsGRPCSSL": 19130,
+        "ftsSSL": 18094,
+        "kv": 11210,
+        "kvSSL": 11207,
+        "mgmt": 8091,
+        "mgmtSSL": 18091,
+        "n1ql": 8093,
+        "n1qlSSL": 18093,
+        "projector": 9999
+      },
+      "thisNode": true,
+      "hostname": "192.168.64.128",
+      "serverGroup": "Group 1",
+      "alternateAddresses": {
+        "external": {
+          "hostname": "privatelink.example.com",
+          "ports": {
+            "mgmt": 28091,
+            "mgmtSSL": 38091,
+            "kv": 21210,
+            "kvSSL": 21207,
+            "capi": 28092,
+            "capiSSL": 38092,
+            "n1ql": 28093,
+            "n1qlSSL": 38093
+          }
+        }
+      }
+    },
+    {
+      "nodeUUID": "09ea451d2e66d97e7e40d45816fee11d",
+      "services": {
+        "capi": 8092,
+        "capiSSL": 18092,
+        "indexAdmin": 9100,
+        "indexHttp": 9102,
+        "indexHttps": 19102,
+        "indexScan": 9101,
+        "indexStreamCatchup": 9104,
+        "indexStreamInit": 9103,
+        "indexStreamMaint": 9105,
+        "kv": 11210,
+        "kvSSL": 11207,
+        "mgmt": 8091,
+        "mgmtSSL": 18091,
+        "n1ql": 8093,
+        "n1qlSSL": 18093,
+        "projector": 9999
+      },
+      "hostname": "192.168.64.129",
+      "serverGroup": "Group 1",
+      "alternateAddresses": {
+        "external": {
+          "hostname": "privatelink.example.com",
+          "ports": {
+            "mgmt": 28091,
+            "mgmtSSL": 38091,
+            "kv": 21210,
+            "kvSSL": 21207,
+            "capi": 28092,
+            "capiSSL": 38092,
+            "n1ql": 28093,
+            "n1qlSSL": 38093
+          }
+        }
+      }
+    },
+    {
+      "nodeUUID": "c224f427a686bcdeb43eb4e6b91c9c7b",
+      "services": {
+        "capi": 8092,
+        "capiSSL": 18092,
+        "kv": 11210,
+        "kvSSL": 11207,
+        "mgmt": 8091,
+        "mgmtSSL": 18091,
+        "n1ql": 8093,
+        "n1qlSSL": 18093,
+        "projector": 9999
+      },
+      "hostname": "192.168.64.130",
+      "serverGroup": "Group 1",
+      "alternateAddresses": {
+        "external": {
+          "hostname": "privatelink.example.com",
+          "ports": {
+            "mgmt": 28091,
+            "mgmtSSL": 38091,
+            "kv": 21210,
+            "kvSSL": 21207,
+            "capi": 28092,
+            "capiSSL": 38092,
+            "n1ql": 28093,
+            "n1qlSSL": 38093
+          }
+        }
+      }
+    }
+  ],
+  "revEpoch": 1,
+  "clusterCapabilitiesVer": [
+    1,
+    0
+  ],
+  "clusterCapabilities": {
+    "n1ql": [
+      "costBasedOptimizer",
+      "indexAdvisor",
+      "javaScriptFunctions",
+      "inlineFunctions",
+      "enhancedPreparedStatements",
+      "readFromReplica",
+      "externalCollections",
+      "conversationalQuery"
+    ],
+    "search": [
+      "vectorSearch",
+      "scopedSearchIndex",
+      "scoreFusion",
+      "udfQuery"
+    ]
+  },
+  "clusterUUID": "801b2f4c0e8599f05d6bb9a9c462d3a4",
+  "clusterName": "test-cluster",
+  "prod": "server",
+  "prodName": "Couchbase Server"
+}

@@ -16,6 +16,7 @@ import (
 type N1QLRowReader struct {
 	streamer   *queryStreamer
 	endpoint   string
+	nodeUUID   string
 	statement  string
 	statusCode int
 }
@@ -94,6 +95,12 @@ func (q *N1QLRowReader) Endpoint() string {
 	return q.endpoint
 }
 
+// NodeUUID returns the node UUID of the node that this query was run against.
+// Internal: This should never be used and is not supported.
+func (q *N1QLRowReader) NodeUUID() string {
+	return q.nodeUUID
+}
+
 // N1QLQueryOptions represents the various options available for a n1ql query.
 type N1QLQueryOptions struct {
 	Payload       []byte
@@ -102,8 +109,22 @@ type N1QLQueryOptions struct {
 
 	// Internal: This should never be used and is not supported.
 	User string
+
 	// Internal: This should never be used and is not supported.
 	Endpoint string
+
+	// NodeUUID routes the query to the query endpoint of the node with this node UUID. Cannot be used with Endpoint. Not supported by PreparedN1QLQuery,
+	// Internal: This should never be used and is not supported.
+	NodeUUID string
+
+	// RequireNodeAffinity requires that the query endpoint picked for this query identifies a single node, so that the
+	// node UUID that the query was run against can be used to route later queries to the same node. It only applies
+	// when neither Endpoint nor NodeUUID is set, NodeUUID already implies it. Only query endpoints with a node UUID are
+	// picked. If the cluster config maps different node UUIDs to the same query address (e.g. Private Link) then the
+	// request fails with ErrFeatureNotAvailable and is not retried. Cannot be used with Endpoint. Not supported by
+	// PreparedN1QLQuery, which rejects it.
+	// Internal: This should never be used and is not supported.
+	RequireNodeAffinity bool
 
 	TraceContext RequestSpanContext
 }
@@ -119,6 +140,7 @@ func wrapN1QLError(req *httpRequest, statement string, err error, errBody string
 
 	if req != nil {
 		ierr.Endpoint = req.Endpoint
+		ierr.NodeUUID = req.dispatchNodeUUID
 		ierr.ClientContextID = req.UniqueID
 		ierr.RetryAttempts = req.RetryAttempts()
 		ierr.RetryReasons = req.RetryReasons()
@@ -427,6 +449,13 @@ func (nqc *n1qlQueryComponent) OnNewRouteConfig(cfg *routeConfig) {
 
 // N1QLQuery executes a N1QL query
 func (nqc *n1qlQueryComponent) N1QLQuery(opts N1QLQueryOptions, cb N1QLQueryCallback) (PendingOp, error) {
+	if opts.Endpoint != "" && opts.NodeUUID != "" {
+		return nil, wrapN1QLError(nil, "", wrapError(errInvalidArgument, "endpoint and node uuid cannot be used together"), "", 0)
+	}
+	if opts.Endpoint != "" && opts.RequireNodeAffinity {
+		return nil, wrapN1QLError(nil, "", wrapError(errInvalidArgument, "endpoint and require node affinity cannot be used together"), "", 0)
+	}
+
 	tracer := nqc.tracer.StartTelemeteryHandler(metricValueServiceQueryValue, "N1QLQuery",
 		opts.TraceContext)
 
@@ -448,18 +477,20 @@ func (nqc *n1qlQueryComponent) N1QLQuery(opts N1QLQueryOptions, cb N1QLQueryCall
 
 	ctx, cancel := context.WithCancel(context.Background())
 	ireq := &httpRequest{
-		Service:          N1qlService,
-		Method:           "POST",
-		Path:             "/query/service",
-		IsIdempotent:     readOnly,
-		UniqueID:         clientContextID,
-		Deadline:         opts.Deadline,
-		RetryStrategy:    opts.RetryStrategy,
-		RootTraceContext: tracer.RootContext(),
-		Context:          ctx,
-		CancelFunc:       cancel,
-		User:             opts.User,
-		Endpoint:         opts.Endpoint,
+		Service:             N1qlService,
+		Method:              "POST",
+		Path:                "/query/service",
+		IsIdempotent:        readOnly,
+		UniqueID:            clientContextID,
+		Deadline:            opts.Deadline,
+		RetryStrategy:       opts.RetryStrategy,
+		RootTraceContext:    tracer.RootContext(),
+		Context:             ctx,
+		CancelFunc:          cancel,
+		User:                opts.User,
+		Endpoint:            opts.Endpoint,
+		NodeUUID:            opts.NodeUUID,
+		RequireNodeAffinity: opts.RequireNodeAffinity,
 	}
 
 	go func() {
@@ -479,6 +510,13 @@ func (nqc *n1qlQueryComponent) N1QLQuery(opts N1QLQueryOptions, cb N1QLQueryCall
 
 // PreparedN1QLQuery executes a prepared N1QL query
 func (nqc *n1qlQueryComponent) PreparedN1QLQuery(opts N1QLQueryOptions, cb N1QLQueryCallback) (PendingOp, error) {
+	if opts.NodeUUID != "" {
+		return nil, wrapN1QLError(nil, "", wrapError(errInvalidArgument, "node uuid cannot be used with prepared queries"), "", 0)
+	}
+	if opts.RequireNodeAffinity {
+		return nil, wrapN1QLError(nil, "", wrapError(errInvalidArgument, "require node affinity cannot be used with prepared queries"), "", 0)
+	}
+
 	tracer := nqc.tracer.StartTelemeteryHandler(metricValueServiceQueryValue, "PreparedN1QLQuery", opts.TraceContext)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -838,6 +876,7 @@ func (nqc *n1qlQueryComponent) execute(ireq *httpRequest, payloadMap map[string]
 		return &N1QLRowReader{
 			streamer:   streamer,
 			endpoint:   resp.Endpoint,
+			nodeUUID:   ireq.dispatchNodeUUID,
 			statement:  statementForErr,
 			statusCode: resp.StatusCode,
 		}, nil
