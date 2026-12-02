@@ -285,10 +285,17 @@ type N1QLError struct {
 	Endpoint        string
 	RetryReasons    []RetryReason
 	RetryAttempts   uint32
+
 	// Uncommitted: This API may change in the future.
 	ErrorText string
+
 	// Uncommitted: This API may change in the future.
 	HTTPResponseCode int
+
+	// NodeUUID is the node UUID of the node that the request was last sent to. It is empty if the request was never
+	// sent. It does not imply that the node received the request.
+	// Internal: This should never be used and is not supported.
+	NodeUUID string
 }
 
 // MarshalJSON implements the Marshaler interface.
@@ -299,6 +306,7 @@ func (e N1QLError) MarshalJSON() ([]byte, error) {
 		ClientContextID  string          `json:"client_context_id,omitempty"`
 		Errors           []N1QLErrorDesc `json:"errors,omitempty"`
 		Endpoint         string          `json:"endpoint,omitempty"`
+		NodeUUID         string          `json:"node_uuid,omitempty"`
 		RetryReasons     []RetryReason   `json:"retry_reasons,omitempty"`
 		RetryAttempts    uint32          `json:"retry_attempts,omitempty"`
 		HTTPResponseCode int             `json:"status_code,omitempty"`
@@ -308,6 +316,7 @@ func (e N1QLError) MarshalJSON() ([]byte, error) {
 		ClientContextID:  e.ClientContextID,
 		Errors:           e.Errors,
 		Endpoint:         e.Endpoint,
+		NodeUUID:         e.NodeUUID,
 		RetryReasons:     e.RetryReasons,
 		RetryAttempts:    e.RetryAttempts,
 		HTTPResponseCode: e.HTTPResponseCode,
@@ -322,6 +331,7 @@ func (e N1QLError) Error() string {
 		ClientContextID  string          `json:"client_context_id,omitempty"`
 		Errors           []N1QLErrorDesc `json:"errors,omitempty"`
 		Endpoint         string          `json:"endpoint,omitempty"`
+		NodeUUID         string          `json:"node_uuid,omitempty"`
 		RetryReasons     []RetryReason   `json:"retry_reasons,omitempty"`
 		RetryAttempts    uint32          `json:"retry_attempts,omitempty"`
 		ErrorText        string          `json:"error_text,omitempty"`
@@ -332,6 +342,7 @@ func (e N1QLError) Error() string {
 		ClientContextID:  e.ClientContextID,
 		Errors:           e.Errors,
 		Endpoint:         e.Endpoint,
+		NodeUUID:         e.NodeUUID,
 		RetryReasons:     e.RetryReasons,
 		RetryAttempts:    e.RetryAttempts,
 		ErrorText:        e.ErrorText,

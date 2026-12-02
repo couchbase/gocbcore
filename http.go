@@ -32,8 +32,12 @@ type httpRequest struct {
 
 	User string
 
-	retryCount   uint32
-	retryReasons []RetryReason
+	// RequireNodeAffinity only applies when the endpoint is picked at random, see N1QLQueryOptions.RequireNodeAffinity.
+	RequireNodeAffinity bool
+
+	retryCount       uint32
+	retryReasons     []RetryReason
+	dispatchNodeUUID string
 }
 
 func (hr *httpRequest) retryStrategy() RetryStrategy {
