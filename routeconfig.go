@@ -15,7 +15,7 @@ type routeEndpoint struct {
 	IsSeedNode  bool
 	ServerGroup string
 
-	// NodeUUID is a unique identifier for the node that is given by ns-server. Only used as an attribute for app telemetry metrics.
+	// NodeUUID is a unique identifier for the node that is given by ns-server.
 	NodeUUID string
 
 	// CanonicalAddress is the address for the node as given in cfgBucket.NodesExt[<index>].Hostname.
