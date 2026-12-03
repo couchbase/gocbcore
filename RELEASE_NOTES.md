@@ -1,5 +1,20 @@
 # Release Notes
 
+## Version 10.10.1 (3 December 2026)
+
+### Fixed Issues
+
+* [GOCBC-1898](https://jira.issues.couchbase.com/browse/GOCBC-1898):
+  * Fixed a data race that could occur when a KV connection was gracefully closed while its last in-flight request was completing.
+* [GOCBC-1899](https://jira.issues.couchbase.com/browse/GOCBC-1899):
+  * Fixed an issue, introduced in 10.9.0, where the default SASL mechanisms of `PasswordAuthProvider` were swapped, so PLAIN was used for non-TLS connections and SCRAM for TLS connections. It now defaults to SCRAM-SHA512, SCRAM-SHA256 and SCRAM-SHA1 without TLS, and to PLAIN with TLS. `ReconfigureSecurity` now also recomputes the mechanisms from the user-specified ones (if any), the auth provider and the new TLS setting, rather than keeping the ones already in use.
+* [GOCBC-1900](https://jira.issues.couchbase.com/browse/GOCBC-1900):
+  * `ReconfigureSecurity` no longer returns an error when `UseTLS` is enabled and no `TLSRootCAProvider` is specified. The agent's existing root CA provider is used instead. If the agent has never had one, the system cert pool and the Capella root CA are trusted, as when creating an agent. Also fixed an issue where `ReconfigureSecurity` did not release an internal lock when returning an error, which could cause subsequent calls to deadlock.
+* [GOCBC-1923](https://jira.issues.couchbase.com/browse/GOCBC-1923):
+  * Fixed an issue where the duration of Eventing service requests was not recorded in application telemetry.
+* [GOCBC-1932](https://jira.issues.couchbase.com/browse/GOCBC-1932):
+  * Fixed an issue, where `AgentGroup.OpenBucket` did not release an internal lock when creating the bucket's agent failed. This caused subsequent calls on the `AgentGroup`, such as `OpenBucket`, `GetAgent`, `Close` and `ReconfigureSecurity`, to deadlock.
+
 ## Version 10.10.0 (7 October 2026)
 
 ### New Features and Behavioral Changes
