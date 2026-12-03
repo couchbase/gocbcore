@@ -14,6 +14,7 @@ type clusterAgent struct {
 	auth                   AuthProvider
 	tlsConfig              *dynTLSConfig
 	verifyPeerCertificate  func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error
+	tlsRootCAProvider      func() *x509.CertPool
 
 	httpMux     *httpMux
 	tracer      *tracerComponent
@@ -55,6 +56,7 @@ func createClusterAgent(config *clusterAgentConfig) (*clusterAgent, error) {
 
 	c.tlsConfig = tlsConfig
 	c.verifyPeerCertificate = config.SecurityConfig.VerifyPeerCertificateFn
+	c.tlsRootCAProvider = initialTLSRootCAProvider(tlsConfig, config.SecurityConfig.TLSRootCAProvider)
 
 	// App telemetry not supported in ns_server mode
 	if !config.SecurityConfig.NoTLSSeedNode {
@@ -291,17 +293,27 @@ func (agent *clusterAgent) ReconfigureSecurity(opts ReconfigureSecurityOptions) 
 		opts.VerifyPeerCertificateFn = agent.verifyPeerCertificate
 	}
 
+	// If TLSRootCAProvider is not provided, keep the existing one, for the same reason as VerifyPeerCertificateFn.
+	caProvider := opts.TLSRootCAProvider
+	if caProvider == nil {
+		caProvider = agent.tlsRootCAProvider
+	}
+
 	var tlsConfig *dynTLSConfig
 	if opts.UseTLS {
-		if opts.TLSRootCAProvider == nil {
-			return wrapError(errInvalidArgument, "must provide TLSRootCAProvider when UseTLS is true")
+		var err error
+		caProvider, err = tlsRootCAProviderOrDefault(caProvider)
+		if err != nil {
+			agent.connectionSettingsLock.Unlock()
+			return err
 		}
-		tlsConfig = createTLSConfig(auth, nil, opts.TLSRootCAProvider, opts.VerifyPeerCertificateFn)
+		tlsConfig = createTLSConfig(auth, nil, caProvider, opts.VerifyPeerCertificateFn)
 	}
 
 	agent.auth = auth
 	agent.tlsConfig = tlsConfig
 	agent.verifyPeerCertificate = opts.VerifyPeerCertificateFn
+	agent.tlsRootCAProvider = caProvider
 	agent.connectionSettingsLock.Unlock()
 
 	agent.httpMux.UpdateTLS(tlsConfig, auth)
