@@ -1,5 +1,13 @@
 # Release Notes
 
+## Version 10.9.5 (3 December 2026)
+
+### Fixed Issues
+
+* [GOCBC-1899](https://jira.issues.couchbase.com/browse/GOCBC-1899): Fixed an issue, introduced in 10.9.0, where the default SASL mechanisms of `PasswordAuthProvider` were swapped, so PLAIN was used for non-TLS connections and SCRAM for TLS connections. It now defaults to SCRAM-SHA512, SCRAM-SHA256 and SCRAM-SHA1 without TLS, and to PLAIN with TLS. `ReconfigureSecurity` now also recomputes the mechanisms from the user-specified ones (if any), the auth provider and the new TLS setting, rather than keeping the ones already in use.
+
+* [GOCBC-1900](https://jira.issues.couchbase.com/browse/GOCBC-1900): `ReconfigureSecurity` no longer returns an error when `UseTLS` is enabled and no `TLSRootCAProvider` is specified. The agent's existing root CA provider is used instead. If the agent has never had one, the system cert pool and the Capella root CA are trusted, as when creating an agent. Also fixed an issue where `ReconfigureSecurity` did not release an internal lock when returning an error, which could cause subsequent calls to deadlock.
+
 ## Version 10.9.4 (2 September 2026)
 
 ### New Features and Behavioral Changes
