@@ -1,7 +1,7 @@
 package gocbcore
 
 const (
-	goCbCoreVersionStr = "v10.10.0"
+	goCbCoreVersionStr = "v10.10.1"
 )
 
 type bucketType int
