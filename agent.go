@@ -50,6 +50,7 @@ type Agent struct {
 	// is derived from the auth provider and TLS setting, and is recomputed whenever those change.
 	userAuthMechanisms []AuthMechanism
 	tlsConfig          *dynTLSConfig
+	tlsRootCAProvider  func() *x509.CertPool
 
 	srvDetails  *srvDetails
 	shutdownSig chan struct{}
@@ -94,6 +95,7 @@ func createAgent(config *AgentConfig) (*Agent, error) {
 		return nil, err
 	}
 	c.tlsConfig = tlsConfig
+	c.tlsRootCAProvider = initialTLSRootCAProvider(tlsConfig, config.SecurityConfig.TLSRootCAProvider)
 
 	httpIdleConnTimeout := 1000 * time.Millisecond
 	if config.HTTPConfig.IdleConnectionTimeout > 0 {
@@ -612,7 +614,9 @@ func (agent *Agent) ForceReconnect() {
 // ReconfigureSecurityOptions are the options available to the ReconfigureSecurity function.
 type ReconfigureSecurityOptions struct {
 	UseTLS bool
-	// If is nil will default to the TLSRootCAProvider already in use by the agent.
+	// If is nil will default to the TLSRootCAProvider already in use by the agent, or last in use if TLS is currently
+	// disabled. If the agent has never had a TLSRootCAProvider then the system cert pool and the Capella root CA are
+	// trusted, as when creating an agent.
 	TLSRootCAProvider func() *x509.CertPool
 
 	Auth AuthProvider
@@ -652,12 +656,22 @@ func (agent *Agent) ReconfigureSecurity(opts ReconfigureSecurityOptions) error {
 		userMechs = agent.userAuthMechanisms
 	}
 
+	// If TLSRootCAProvider is not provided, keep the existing one. This is
+	// tracked independently of tlsConfig so that it survives a TLS disable/enable cycle.
+	caProvider := opts.TLSRootCAProvider
+	if caProvider == nil {
+		caProvider = agent.tlsRootCAProvider
+	}
+
 	var tlsConfig *dynTLSConfig
 	if opts.UseTLS {
-		if opts.TLSRootCAProvider == nil {
-			return wrapError(errInvalidArgument, "must provide TLSRootCAProvider when UseTLS is true")
+		var err error
+		caProvider, err = tlsRootCAProviderOrDefault(caProvider)
+		if err != nil {
+			agent.connectionSettingsLock.Unlock()
+			return err
 		}
-		tlsConfig = createTLSConfig(auth, nil, opts.TLSRootCAProvider)
+		tlsConfig = createTLSConfig(auth, nil, caProvider)
 	}
 
 	// Recompute the mechanisms rather than reusing the ones in use, as the defaults depend on both the auth provider
@@ -668,6 +682,7 @@ func (agent *Agent) ReconfigureSecurity(opts ReconfigureSecurityOptions) error {
 	agent.userAuthMechanisms = userMechs
 	agent.authMechanisms = mechs
 	agent.tlsConfig = tlsConfig
+	agent.tlsRootCAProvider = caProvider
 	agent.connectionSettingsLock.Unlock()
 
 	agent.cfgManager.UseTLS(tlsConfig != nil)
@@ -885,23 +900,46 @@ func authMechanismsFromConfig(authProvider AuthProvider, authMechanisms []AuthMe
 	return authMechanisms
 }
 
+// defaultTLSRootCAProvider returns a root CA provider which trusts the system cert pool and the Capella root CA.
+func defaultTLSRootCAProvider() (func() *x509.CertPool, error) {
+	pool, err := x509.SystemCertPool()
+	if err != nil {
+		return nil, wrapError(err, "failed to load system cert pool")
+	}
+	pool.AppendCertsFromPEM(capellaRootCA)
+
+	return func() *x509.CertPool {
+		return pool
+	}, nil
+}
+
+// tlsRootCAProviderOrDefault returns the given root CA provider, or the default one if it is nil.
+func tlsRootCAProviderOrDefault(provider func() *x509.CertPool) (func() *x509.CertPool, error) {
+	if provider != nil {
+		return provider, nil
+	}
+
+	logDebugf("TLS enabled with no root ca provider - trusting system cert pool and Capella root CA")
+	return defaultTLSRootCAProvider()
+}
+
+// initialTLSRootCAProvider returns the root CA provider for a newly created agent to track: the one in use if TLS is
+// enabled, which may be the default one, otherwise the configured one, which may be nil.
+func initialTLSRootCAProvider(tlsConfig *dynTLSConfig, configured func() *x509.CertPool) func() *x509.CertPool {
+	if tlsConfig != nil {
+		return tlsConfig.Provider
+	}
+	return configured
+}
+
 func setupTLSConfig(addrs []string, config SecurityConfig) (*dynTLSConfig, error) {
 	var tlsConfig *dynTLSConfig
 	if config.UseTLS {
-		if config.TLSRootCAProvider == nil {
-			logDebugf("TLS enabled with no root ca provider - trusting system cert pool and Capella root CA")
-
-			pool, err := x509.SystemCertPool()
-			if err != nil {
-				return nil, wrapError(err, "failed to load system cert pool")
-			}
-			pool.AppendCertsFromPEM(capellaRootCA)
-
-			config.TLSRootCAProvider = func() *x509.CertPool {
-				return pool
-			}
+		provider, err := tlsRootCAProviderOrDefault(config.TLSRootCAProvider)
+		if err != nil {
+			return nil, err
 		}
-		tlsConfig = createTLSConfig(config.Auth, nil, config.TLSRootCAProvider)
+		tlsConfig = createTLSConfig(config.Auth, nil, provider)
 	} else {
 		var endsInCloud bool
 		for _, host := range addrs {

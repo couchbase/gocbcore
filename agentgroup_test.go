@@ -1,6 +1,7 @@
 package gocbcore
 
 import (
+	"crypto/x509"
 	"errors"
 	"sync"
 	"time"
@@ -143,4 +144,224 @@ func (suite *StandardTestSuite) TestAgentGroupWaitUntilReadyInvalidCredentials()
 			s.Wait(6)
 		})
 	}
+}
+
+// Ensures that ReconfigureSecurity keeps TLS enabled, with the root CAs already in use, when UseTLS is set without a
+// TLSRootCAProvider. Validates fix for GOCBC-1900.
+func (suite *UnitTestSuite) TestAgentGroupReconfigureSecurityUseTLSWithoutRootCAProvider() {
+	// There is no server, so connections to it fail.
+	globalTestLogger.SuppressWarnings(true)
+	defer globalTestLogger.SuppressWarnings(false)
+
+	config := AgentGroupConfig{}
+	suite.Require().NoError(config.FromConnStr("couchbases://127.0.0.1"))
+	config.SecurityConfig.Auth = PasswordAuthProvider{Username: "app", Password: "old-password"}
+
+	ag, err := CreateAgentGroup(&config)
+	suite.Require().NoError(err)
+	defer ag.Close()
+
+	suite.Require().NoError(ag.OpenBucket("opened-before"))
+
+	err = ag.ReconfigureSecurity(ReconfigureSecurityOptions{
+		UseTLS:      true,
+		Auth:        PasswordAuthProvider{Username: "app", Password: "new-password"},
+		NoReconnect: true,
+	})
+	suite.Require().NoError(err)
+
+	suite.Assert().True(ag.GetAgent("opened-before").IsSecure())
+
+	ag.clusterAgent.connectionSettingsLock.Lock()
+	clusterTLSConfig := ag.clusterAgent.tlsConfig
+	ag.clusterAgent.connectionSettingsLock.Unlock()
+	suite.Require().NotNil(clusterTLSConfig)
+	suite.Assert().NotNil(clusterTLSConfig.Provider)
+
+	suite.Require().NoError(ag.OpenBucket("opened-after"))
+	suite.Assert().True(ag.GetAgent("opened-after").IsSecure())
+}
+
+// Ensures that AgentGroup.ReconfigureSecurity, when enabling TLS without a TLSRootCAProvider, uses the group's custom
+// root CAs for the existing agents, the cluster agent and new agents alike. Validates fix for GOCBC-1900.
+func (suite *UnitTestSuite) TestAgentGroupReconfigureSecurityUseTLSKeepsCustomRootCAProvider() {
+	// There is no server, so connections to it fail.
+	globalTestLogger.SuppressWarnings(true)
+	defer globalTestLogger.SuppressWarnings(false)
+
+	customPool := x509.NewCertPool()
+
+	type tCase struct {
+		name             string
+		useTLSAtCreation bool
+	}
+
+	testCases := []tCase{
+		{
+			name:             "EnablingTLS",
+			useTLSAtCreation: false,
+		},
+		{
+			name:             "ReenablingTLS",
+			useTLSAtCreation: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			connStr := "couchbase://127.0.0.1"
+			if tc.useTLSAtCreation {
+				connStr = "couchbases://127.0.0.1"
+			}
+
+			config := AgentGroupConfig{}
+			suite.Require().NoError(config.FromConnStr(connStr))
+			config.SecurityConfig.Auth = PasswordAuthProvider{Username: "app", Password: "password"}
+			config.SecurityConfig.TLSRootCAProvider = func() *x509.CertPool { return customPool }
+
+			ag, err := CreateAgentGroup(&config)
+			suite.Require().NoError(err)
+			defer ag.Close()
+
+			suite.Require().NoError(ag.OpenBucket("opened-before"))
+
+			if tc.useTLSAtCreation {
+				suite.Require().NoError(ag.ReconfigureSecurity(ReconfigureSecurityOptions{
+					UseTLS:      false,
+					NoReconnect: true,
+				}))
+				suite.Require().False(ag.GetAgent("opened-before").IsSecure())
+			}
+
+			suite.Require().NoError(ag.ReconfigureSecurity(ReconfigureSecurityOptions{
+				UseTLS:      true,
+				NoReconnect: true,
+			}))
+
+			suite.Require().NoError(ag.OpenBucket("opened-after"))
+
+			ag.clusterAgent.connectionSettingsLock.Lock()
+			clusterTLSConfig := ag.clusterAgent.tlsConfig
+			ag.clusterAgent.connectionSettingsLock.Unlock()
+			suite.Require().NotNil(clusterTLSConfig)
+			suite.Assert().Same(customPool, clusterTLSConfig.Provider())
+
+			for _, bucket := range []string{"opened-before", "opened-after"} {
+				agent := ag.GetAgent(bucket)
+				suite.Assert().True(agent.IsSecure(), bucket)
+				suite.Assert().Same(customPool, agentRootCAs(suite, agent), bucket)
+			}
+		})
+	}
+}
+
+// Ensures that Agent.ReconfigureSecurity, when enabling TLS without a TLSRootCAProvider, uses the root CAs in use, or
+// last in use if TLS was disabled, otherwise the default ones. Validates fix for GOCBC-1900.
+func (suite *UnitTestSuite) TestAgentReconfigureSecurityUseTLSWithoutRootCAProvider() {
+	// There is no server, so connections to it fail.
+	globalTestLogger.SuppressWarnings(true)
+	defer globalTestLogger.SuppressWarnings(false)
+
+	customPool := x509.NewCertPool()
+	customProvider := func() *x509.CertPool { return customPool }
+
+	type tCase struct {
+		name             string
+		useTLSAtCreation bool
+		rootCAProvider   func() *x509.CertPool
+		disableTLSFirst  bool
+	}
+
+	testCases := []tCase{
+		{
+			name:             "KeepsCustomRootCAProvider",
+			useTLSAtCreation: true,
+			rootCAProvider:   customProvider,
+		},
+		{
+			name:             "KeepsDefaultRootCAProvider",
+			useTLSAtCreation: true,
+		},
+		{
+			name:             "KeepsCustomRootCAProviderAfterTLSDisabled",
+			useTLSAtCreation: true,
+			rootCAProvider:   customProvider,
+			disableTLSFirst:  true,
+		},
+		{
+			name:             "KeepsDefaultRootCAProviderAfterTLSDisabled",
+			useTLSAtCreation: true,
+			disableTLSFirst:  true,
+		},
+		{
+			name:             "UsesCustomRootCAProviderWhenEnablingTLS",
+			useTLSAtCreation: false,
+			rootCAProvider:   customProvider,
+		},
+		{
+			name:             "UsesDefaultRootCAProviderWhenEnablingTLS",
+			useTLSAtCreation: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			connStr := "couchbase://127.0.0.1/default"
+			if tc.useTLSAtCreation {
+				connStr = "couchbases://127.0.0.1/default"
+			}
+
+			config := AgentConfig{}
+			suite.Require().NoError(config.FromConnStr(connStr))
+			config.SecurityConfig.Auth = PasswordAuthProvider{Username: "app", Password: "password"}
+			config.SecurityConfig.TLSRootCAProvider = tc.rootCAProvider
+
+			agent, err := CreateAgent(&config)
+			suite.Require().NoError(err)
+			defer agent.Close()
+
+			// The root CAs that should be in use once TLS is enabled: the custom ones, otherwise the ones in use at
+			// creation. When TLS is disabled at creation without custom ones, the default ones are created later.
+			var expectedRootCAs *x509.CertPool
+			if tc.rootCAProvider != nil {
+				expectedRootCAs = customPool
+			} else if tc.useTLSAtCreation {
+				expectedRootCAs = agentRootCAs(suite, agent)
+			}
+
+			if tc.disableTLSFirst {
+				suite.Require().NoError(agent.ReconfigureSecurity(ReconfigureSecurityOptions{
+					UseTLS:      false,
+					NoReconnect: true,
+				}))
+				suite.Require().False(agent.IsSecure())
+			}
+
+			err = agent.ReconfigureSecurity(ReconfigureSecurityOptions{
+				UseTLS:      true,
+				NoReconnect: true,
+			})
+			suite.Require().NoError(err)
+			suite.Assert().True(agent.IsSecure())
+
+			rootCAs := agentRootCAs(suite, agent)
+			if expectedRootCAs != nil {
+				suite.Assert().Same(expectedRootCAs, rootCAs)
+			} else {
+				suite.Assert().NotNil(rootCAs)
+				suite.Assert().NotSame(customPool, rootCAs)
+			}
+		})
+	}
+}
+
+// agentRootCAs returns the root CAs trusted by the agent, failing the test if TLS is not enabled.
+func agentRootCAs(suite *UnitTestSuite, agent *Agent) *x509.CertPool {
+	agent.connectionSettingsLock.Lock()
+	tlsConfig := agent.tlsConfig
+	agent.connectionSettingsLock.Unlock()
+	suite.Require().NotNil(tlsConfig)
+	suite.Require().NotNil(tlsConfig.Provider)
+
+	return tlsConfig.Provider()
 }
