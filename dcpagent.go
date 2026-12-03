@@ -38,6 +38,7 @@ type DCPAgent struct {
 	userAuthMechanisms    []AuthMechanism
 	tlsConfig             *dynTLSConfig
 	verifyPeerCertificate func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error
+	tlsRootCAProvider     func() *x509.CertPool
 
 	srvDetails *srvDetails
 
@@ -169,6 +170,7 @@ func CreateDcpAgent(config *DCPAgentConfig, dcpStreamName string, openFlags memd
 	}
 	c.tlsConfig = tlsConfig
 	c.verifyPeerCertificate = config.SecurityConfig.VerifyPeerCertificateFn
+	c.tlsRootCAProvider = initialTLSRootCAProvider(tlsConfig, config.SecurityConfig.TLSRootCAProvider)
 
 	c.userAuthMechanisms = config.SecurityConfig.AuthMechanisms
 	c.authMechanisms = authMechanismsFromConfig(config.SecurityConfig.Auth, config.SecurityConfig.AuthMechanisms, config.SecurityConfig.UseTLS)
@@ -530,12 +532,21 @@ func (agent *DCPAgent) ReconfigureSecurity(opts ReconfigureSecurityOptions) erro
 		opts.VerifyPeerCertificateFn = agent.verifyPeerCertificate
 	}
 
+	// If TLSRootCAProvider is not provided, keep the existing one, for the same reason as VerifyPeerCertificateFn.
+	caProvider := opts.TLSRootCAProvider
+	if caProvider == nil {
+		caProvider = agent.tlsRootCAProvider
+	}
+
 	var tlsConfig *dynTLSConfig
 	if opts.UseTLS {
-		if opts.TLSRootCAProvider == nil {
-			return wrapError(errInvalidArgument, "must provide TLSRootCAProvider when UseTLS is true")
+		var err error
+		caProvider, err = tlsRootCAProviderOrDefault(caProvider)
+		if err != nil {
+			agent.connectionSettingsLock.Unlock()
+			return err
 		}
-		tlsConfig = createTLSConfig(auth, nil, opts.TLSRootCAProvider, opts.VerifyPeerCertificateFn)
+		tlsConfig = createTLSConfig(auth, nil, caProvider, opts.VerifyPeerCertificateFn)
 	}
 
 	// Recompute the mechanisms rather than reusing the ones in use, as the defaults depend on both the auth provider
@@ -547,6 +558,7 @@ func (agent *DCPAgent) ReconfigureSecurity(opts ReconfigureSecurityOptions) erro
 	agent.authMechanisms = mechs
 	agent.tlsConfig = tlsConfig
 	agent.verifyPeerCertificate = opts.VerifyPeerCertificateFn
+	agent.tlsRootCAProvider = caProvider
 	agent.connectionSettingsLock.Unlock()
 
 	agent.cfgManager.UseTLS(tlsConfig != nil)
