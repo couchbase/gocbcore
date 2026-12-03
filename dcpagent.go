@@ -32,7 +32,10 @@ type DCPAgent struct {
 	connectionSettingsLock sync.Mutex
 	auth                   AuthProvider
 	authMechanisms         []AuthMechanism
-	tlsConfig              *dynTLSConfig
+	// userAuthMechanisms are the mechanisms explicitly specified by the user, if any. When empty, authMechanisms
+	// is derived from the auth provider and TLS setting, and is recomputed whenever those change.
+	userAuthMechanisms []AuthMechanism
+	tlsConfig          *dynTLSConfig
 
 	srvDetails *srvDetails
 
@@ -164,6 +167,7 @@ func CreateDcpAgent(config *DCPAgentConfig, dcpStreamName string, openFlags memd
 	}
 	c.tlsConfig = tlsConfig
 
+	c.userAuthMechanisms = config.SecurityConfig.AuthMechanisms
 	c.authMechanisms = authMechanismsFromConfig(config.SecurityConfig.Auth, config.SecurityConfig.AuthMechanisms, config.SecurityConfig.UseTLS)
 
 	circuitBreakerConfig := CircuitBreakerConfig{
@@ -506,15 +510,15 @@ func (agent *DCPAgent) ReconfigureSecurity(opts ReconfigureSecurityOptions) erro
 
 	var authProvided bool
 	auth := opts.Auth
-	mechs := opts.AuthMechanisms
+	userMechs := opts.AuthMechanisms
 	agent.connectionSettingsLock.Lock()
 	if auth == nil {
 		auth = agent.auth
 	} else {
 		authProvided = true
 	}
-	if len(mechs) == 0 {
-		mechs = agent.authMechanisms
+	if len(userMechs) == 0 {
+		userMechs = agent.userAuthMechanisms
 	}
 
 	var tlsConfig *dynTLSConfig
@@ -525,7 +529,12 @@ func (agent *DCPAgent) ReconfigureSecurity(opts ReconfigureSecurityOptions) erro
 		tlsConfig = createTLSConfig(auth, nil, opts.TLSRootCAProvider)
 	}
 
+	// Recompute the mechanisms rather than reusing the ones in use, as the defaults depend on both the auth provider
+	// and whether TLS is enabled. Reusing them could, for example, keep PLAIN after TLS has been disabled.
+	mechs := authMechanismsFromConfig(auth, userMechs, tlsConfig != nil)
+
 	agent.auth = auth
+	agent.userAuthMechanisms = userMechs
 	agent.authMechanisms = mechs
 	agent.tlsConfig = tlsConfig
 	agent.connectionSettingsLock.Unlock()
