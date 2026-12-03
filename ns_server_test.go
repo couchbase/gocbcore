@@ -248,7 +248,8 @@ func (suite *StandardTestSuite) TestReconfigureSecurityTLSNoProvider() {
 	err = agent.ReconfigureSecurity(ReconfigureSecurityOptions{
 		UseTLS: true,
 	})
-	suite.Require().NotNil(err, err)
+	suite.Require().NoError(err)
+	suite.Assert().True(agent.IsSecure())
 }
 
 func (suite *StandardTestSuite) TestReconfigureSecurityMemd() {
