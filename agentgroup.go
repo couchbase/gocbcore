@@ -257,14 +257,13 @@ func (ag *AgentGroup) ReconfigureSecurity(opts ReconfigureSecurityOptions) error
 	if len(opts.AuthMechanisms) > 0 {
 		ag.config.SecurityConfig.AuthMechanisms = opts.AuthMechanisms
 	}
-	if opts.UseTLS {
-		if opts.TLSRootCAProvider == nil {
-			return wrapError(errInvalidArgument, "must provide TLSRootCAProvider when UseTLS is true")
-		}
-	}
 
 	ag.config.SecurityConfig.UseTLS = opts.UseTLS
-	ag.config.SecurityConfig.TLSRootCAProvider = opts.TLSRootCAProvider
+	// If no TLSRootCAProvider is provided then keep the one already in use. If there is none then new agents will trust
+	// the system cert pool and the Capella root CA.
+	if opts.TLSRootCAProvider != nil {
+		ag.config.SecurityConfig.TLSRootCAProvider = opts.TLSRootCAProvider
+	}
 
 	if opts.VerifyPeerCertificateFn != nil {
 		ag.config.SecurityConfig.VerifyPeerCertificateFn = opts.VerifyPeerCertificateFn
