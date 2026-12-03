@@ -46,8 +46,11 @@ type Agent struct {
 	connectionSettingsLock sync.Mutex
 	auth                   AuthProvider
 	authMechanisms         []AuthMechanism
-	tlsConfig              *dynTLSConfig
-	verifyPeerCertificate  func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error
+	// userAuthMechanisms are the mechanisms explicitly specified by the user, if any. When empty, authMechanisms
+	// is derived from the auth provider and TLS setting, and is recomputed whenever those change.
+	userAuthMechanisms    []AuthMechanism
+	tlsConfig             *dynTLSConfig
+	verifyPeerCertificate func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error
 
 	srvDetails  *srvDetails
 	shutdownSig chan struct{}
@@ -183,6 +186,7 @@ func createAgent(config *AgentConfig) (*Agent, error) {
 		c.defaultRetryStrategy = newFailFastRetryStrategy()
 	}
 
+	c.userAuthMechanisms = config.SecurityConfig.AuthMechanisms
 	c.authMechanisms = authMechanismsFromConfig(config.SecurityConfig.Auth, config.SecurityConfig.AuthMechanisms, tlsConfig != nil)
 
 	httpEpList := routeEndpoints{}
@@ -619,7 +623,9 @@ type ReconfigureSecurityOptions struct {
 	// Note that if you add PLAIN to the list, this will cause credential leakage on the network
 	// since PLAIN sends the credentials in cleartext. It is disabled by default to prevent downgrade attacks. We
 	// recommend using a TLS connection if using PLAIN.
-	// If is nil will default to the AuthMechanisms already in use by the Agent.
+	// If is nil will default to the AuthMechanisms previously specified by the user, either at agent creation or in a
+	// previous call to ReconfigureSecurity. If the user has never specified any, the default mechanisms for the
+	// auth provider and UseTLS setting are used.
 	AuthMechanisms []AuthMechanism
 
 	// NoReconnect signals that the underlying connections should not be reconnected.
@@ -643,15 +649,15 @@ type ReconfigureSecurityOptions struct {
 func (agent *Agent) ReconfigureSecurity(opts ReconfigureSecurityOptions) error {
 	var authProvided bool
 	auth := opts.Auth
-	mechs := opts.AuthMechanisms
+	userMechs := opts.AuthMechanisms
 	agent.connectionSettingsLock.Lock()
 	if auth == nil {
 		auth = agent.auth
 	} else {
 		authProvided = true
 	}
-	if len(mechs) == 0 {
-		mechs = agent.authMechanisms
+	if len(userMechs) == 0 {
+		userMechs = agent.userAuthMechanisms
 	}
 
 	// If VerifyPeerCertificateFn is not provided, keep the existing one. This is
@@ -668,7 +674,12 @@ func (agent *Agent) ReconfigureSecurity(opts ReconfigureSecurityOptions) error {
 		tlsConfig = createTLSConfig(auth, nil, opts.TLSRootCAProvider, opts.VerifyPeerCertificateFn)
 	}
 
+	// Recompute the mechanisms rather than reusing the ones in use, as the defaults depend on both the auth provider
+	// and whether TLS is enabled. Reusing them could, for example, keep PLAIN after TLS has been disabled.
+	mechs := authMechanismsFromConfig(auth, userMechs, tlsConfig != nil)
+
 	agent.auth = auth
+	agent.userAuthMechanisms = userMechs
 	agent.authMechanisms = mechs
 	agent.tlsConfig = tlsConfig
 	agent.verifyPeerCertificate = opts.VerifyPeerCertificateFn
@@ -867,10 +878,8 @@ func authMechanismsFromConfig(authProvider AuthProvider, authMechanisms []AuthMe
 	// If the user specifies auth mechanisms then we will always use those.
 	if len(authMechanisms) == 0 {
 		if p, ok := authProvider.(AuthMechanismProvider); ok {
-			return p.DefaultAuthMechanisms(useTLS)
-		}
-
-		if useTLS {
+			authMechanisms = p.DefaultAuthMechanisms(useTLS)
+		} else if useTLS {
 			authMechanisms = []AuthMechanism{PlainAuthMechanism}
 		} else {
 			authMechanisms = []AuthMechanism{
@@ -878,8 +887,10 @@ func authMechanismsFromConfig(authProvider AuthProvider, authMechanisms []AuthMe
 				ScramSha256AuthMechanism,
 				ScramSha1AuthMechanism}
 		}
-	} else if !useTLS {
-		// The user has specified their own mechanisms and not using TLS so we check if they've set PLAIN.
+	}
+	if !useTLS {
+		// Whether the mechanisms came from the user or from the auth provider's defaults, warn if PLAIN would be
+		// used without TLS.
 		for _, mech := range authMechanisms {
 			if mech == PlainAuthMechanism {
 				logWarnf("PLAIN sends credentials in plaintext, this will cause credential leakage on the network")
