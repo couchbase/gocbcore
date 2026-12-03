@@ -141,10 +141,10 @@ func (auth PasswordAuthProvider) String() string {
 
 func (auth PasswordAuthProvider) DefaultAuthMechanisms(tlsEnabled bool) []AuthMechanism {
 	if tlsEnabled {
-		return []AuthMechanism{ScramSha512AuthMechanism, ScramSha256AuthMechanism, ScramSha1AuthMechanism}
+		return []AuthMechanism{PlainAuthMechanism}
 	}
 
-	return []AuthMechanism{PlainAuthMechanism}
+	return []AuthMechanism{ScramSha512AuthMechanism, ScramSha256AuthMechanism, ScramSha1AuthMechanism}
 }
 
 // UNCOMMITTED: This API may change in the future.
