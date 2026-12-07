@@ -1932,3 +1932,58 @@ func (suite *UnitTestSuite) TestN1QLEnhancedPreparedSupportIsSticky() {
 	suite.Assert().True(nqc.enhancedPreparedSupported.Load())
 	suite.Assert().NotNil(nqc.queryCache.Get(cacheKey))
 }
+
+// The generated statement comes before the rows, and must be available without iterating them.
+func (suite *UnitTestSuite) TestN1QLRowReaderEarlyMetadataBeforeResults() {
+	res := suite.doN1QLRequest([]byte(`{"requestID":"abc","generated_statement":"SELECT 1","results":[{"a":1},{"a":2}],`+
+		`"status":"success","metrics":{"resultCount":2}}`), 200, nil)
+	suite.Require().NoError(res.err)
+	reader := res.reader
+
+	suite.Assert().JSONEq(`"SELECT 1"`, string(reader.EarlyMetadata("generated_statement")))
+	suite.Assert().JSONEq(`"abc"`, string(reader.EarlyMetadata("requestID")))
+	// Not read yet, comes after the results.
+	suite.Assert().Nil(reader.EarlyMetadata("status"))
+	suite.Assert().Nil(reader.EarlyMetadata("missing"))
+
+	numRows := 0
+	for reader.NextRow() != nil {
+		numRows++
+	}
+	suite.Assert().Equal(2, numRows)
+	suite.Require().NoError(reader.Err())
+
+	// No longer available once the rows have been read.
+	suite.Assert().Nil(reader.EarlyMetadata("generated_statement"))
+
+	meta, err := reader.MetaData()
+	suite.Require().NoError(err)
+	suite.Assert().Contains(string(meta), "generated_statement")
+	suite.Require().NoError(reader.Close())
+}
+
+// Without a results attribute every top-level attribute is read up front.
+func (suite *UnitTestSuite) TestN1QLRowReaderEarlyMetadataNoResults() {
+	res := suite.doN1QLRequest([]byte(`{"requestID":"abc","chatId":"chat-1","status":"success",`+
+		`"metrics":{"elapsedTime":"1ms"}}`), 200, nil)
+	suite.Require().NoError(res.err)
+	reader := res.reader
+
+	suite.Assert().JSONEq(`"chat-1"`, string(reader.EarlyMetadata("chatId")))
+	suite.Assert().JSONEq(`"success"`, string(reader.EarlyMetadata("status")))
+
+	suite.Assert().Nil(reader.NextRow())
+	suite.Assert().Nil(reader.NextRow())
+	suite.Require().NoError(reader.Err())
+
+	meta, err := reader.MetaData()
+	suite.Require().NoError(err)
+	var metaMap map[string]json.RawMessage
+	suite.Require().NoError(json.Unmarshal(meta, &metaMap))
+	suite.Assert().JSONEq(`"chat-1"`, string(metaMap["chatId"]))
+	suite.Assert().JSONEq(`"success"`, string(metaMap["status"]))
+
+	// No longer available once the stream has finished.
+	suite.Assert().Nil(reader.EarlyMetadata("chatId"))
+	suite.Require().NoError(reader.Close())
+}
