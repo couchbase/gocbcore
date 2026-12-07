@@ -20,6 +20,12 @@ func (agi *AgentGroupInternal) SearchCapabilityStatus(cap SearchCapability) Capa
 	return agi.agentGroup.clusterAgent.search.capabilityStatus(cap)
 }
 
+// QueryCapabilityStatus returns the current status for a given query capability.
+// Internal: This should never be used and is not supported.
+func (agi *AgentGroupInternal) QueryCapabilityStatus(cap QueryCapability) CapabilityStatus {
+	return agi.agentGroup.clusterAgent.n1ql.capabilityStatus(cap)
+}
+
 // ClusterLabels returns the cluster name and cluster UUID from the cluster associated with this agent group.
 // Internal: This should never be used and is not supported.
 func (agi *AgentGroupInternal) ClusterLabels() ClusterLabels {
