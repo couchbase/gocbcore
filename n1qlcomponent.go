@@ -91,6 +91,13 @@ func (q N1QLRowReader) PreparedName() (string, error) {
 	return name, nil
 }
 
+// EarlyMetadata returns the raw value of a top-level attribute of the response that appears before the rows, or nil
+// if there is no such attribute. It must be called before the rows have been fully read, after which it returns nil.
+// Internal: This should never be used and is not supported.
+func (q *N1QLRowReader) EarlyMetadata(key string) json.RawMessage {
+	return q.streamer.EarlyMetadata(key)
+}
+
 // Endpoint returns the address that this query was run against.
 // Internal: This should never be used and is not supported.
 func (q *N1QLRowReader) Endpoint() string {
