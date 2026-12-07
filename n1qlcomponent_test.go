@@ -1463,6 +1463,61 @@ func (suite *UnitTestSuite) TestN1QLErrorCodes() {
 			code:        13014,
 			expectedErr: errAuthenticationFailure,
 		},
+		{
+			code:        19220,
+			expectedErr: errRateLimitedFailure,
+		},
+		{
+			code:        19221,
+			expectedErr: errRateLimitedFailure,
+		},
+		{
+			code:        19222,
+			expectedErr: errFeatureNotAvailable,
+		},
+		{
+			code:        19226,
+			expectedErr: errInvalidArgument,
+		},
+		{
+			code:        19228,
+			expectedErr: errInvalidArgument,
+		},
+		{
+			code:        19236,
+			expectedErr: errConversationalChatCurrentlyUnavailable,
+		},
+		{
+			code:        19240,
+			expectedErr: errRateLimitedFailure,
+		},
+		{
+			code:        19241,
+			expectedErr: errAuthenticationFailure,
+		},
+		{
+			code:        19243,
+			expectedErr: nil,
+		},
+		{
+			code:        19246,
+			expectedErr: errInvalidArgument,
+		},
+		{
+			code:        19255,
+			expectedErr: nil,
+		},
+		{
+			code:        19257,
+			expectedErr: errInvalidArgument,
+		},
+		{
+			code: 19243,
+			reason: map[string]interface{}{
+				"code": float64(19240),
+			},
+			expectedErr: errRateLimitedFailure,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1646,4 +1701,156 @@ func (suite *UnitTestSuite) TestN1QLErrorRespHTTPCode() {
 			}
 		})
 	}
+}
+
+// A 19243 is only typed when the nested reason is that there are no live chat slots, both codes are kept.
+func (suite *UnitTestSuite) TestN1QLError19243NestedReason() {
+	type tCase struct {
+		name        string
+		body        string
+		expectedErr error
+	}
+	cases := []tCase{
+		{
+			name:        "no live chat slots",
+			body:        `{"errors":[{"code":19243,"msg":"resume failed","reason":{"code":19240,"msg":"no live chat slots"}}]}`,
+			expectedErr: ErrRateLimitedFailure,
+		},
+		{
+			name: "other nested error",
+			body: `{"errors":[{"code":19243,"msg":"resume failed","reason":{"code":19999,"msg":"something else"}}]}`,
+		},
+		{
+			name: "string reason",
+			body: `{"errors":[{"code":19243,"msg":"resume failed","reason":"something else"}]}`,
+		},
+	}
+
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			raw, descs, err := parseN1QLError([]byte(tc.body))
+			suite.Require().Len(descs, 1)
+			suite.Assert().Equal(uint32(19243), descs[0].Code)
+			if tc.expectedErr == nil {
+				suite.Assert().NoError(err)
+				suite.Assert().NotEmpty(raw)
+				return
+			}
+
+			suite.Assert().ErrorIs(err, tc.expectedErr)
+			suite.Assert().Equal(float64(19240), descs[0].Reason["code"])
+		})
+	}
+}
+
+func (suite *UnitTestSuite) TestN1QLError19236IsConversationalChatCurrentlyUnavailable() {
+	_, _, err := parseN1QLError([]byte(`{"errors":[{"code":19236,"msg":"no live chat"}]}`))
+	suite.Assert().ErrorIs(err, ErrConversationalChatCurrentlyUnavailable)
+}
+
+func (suite *UnitTestSuite) doN1QLRequestWithBody(body string) *N1QLRowReader {
+	res := suite.doN1QLRequest([]byte(body), 200, nil)
+	suite.Require().NoError(res.err)
+	return res.reader
+}
+
+func (suite *UnitTestSuite) TestN1QLRowReaderNoResultsWithStringReasonError() {
+	reader := suite.doN1QLRequestWithBody(`{"requestID":"abc","errors":[{"code":19236,"msg":"chat not found",` +
+		`"reason":"no live chat"}],"status":"errors"}`)
+
+	suite.Assert().Nil(reader.NextRow())
+
+	err := reader.Err()
+	var nErr *N1QLError
+	suite.Require().ErrorAs(err, &nErr)
+	suite.Require().Len(nErr.Errors, 1)
+	suite.Assert().Equal(uint32(19236), nErr.Errors[0].Code)
+	suite.Assert().Nil(nErr.Errors[0].Reason)
+	suite.Assert().Equal("no live chat", nErr.Errors[0].ReasonText)
+	suite.Assert().ErrorIs(err, ErrConversationalChatCurrentlyUnavailable)
+}
+
+func (suite *UnitTestSuite) TestN1QLErrorReasonParsing() {
+	type tCase struct {
+		name           string
+		errors         string
+		expectedReason []map[string]interface{}
+		expectedText   []string
+		expectedJSON   string
+	}
+	cases := []tCase{
+		{
+			name:           "object",
+			errors:         `[{"code":12009,"msg":"DML failed","reason":{"code":12033,"msg":"cas mismatch"}}]`,
+			expectedReason: []map[string]interface{}{{"code": float64(12033), "msg": "cas mismatch"}},
+			expectedText:   []string{""},
+			expectedJSON:   `[{"code":12009,"message":"DML failed","reason":{"code":12033,"msg":"cas mismatch"}}]`,
+		},
+		{
+			name:           "string",
+			errors:         `[{"code":19243,"msg":"resume failed","reason":"could not restore"}]`,
+			expectedReason: []map[string]interface{}{nil},
+			expectedText:   []string{"could not restore"},
+			expectedJSON:   `[{"code":19243,"message":"resume failed","reason":"could not restore"}]`,
+		},
+		{
+			name:           "missing",
+			errors:         `[{"code":5000,"msg":"internal"}]`,
+			expectedReason: []map[string]interface{}{nil},
+			expectedText:   []string{""},
+			expectedJSON:   `[{"code":5000,"message":"internal"}]`,
+		},
+		{
+			name:           "null",
+			errors:         `[{"code":5000,"msg":"internal","reason":null}]`,
+			expectedReason: []map[string]interface{}{nil},
+			expectedText:   []string{""},
+			expectedJSON:   `[{"code":5000,"message":"internal"}]`,
+		},
+		{
+			name: "mixed",
+			errors: `[{"code":19243,"msg":"resume failed","reason":{"code":19240,"msg":"no slots"}},` +
+				`{"code":19222,"msg":"disabled","reason":"natural language disabled","retry":true}]`,
+			expectedReason: []map[string]interface{}{{"code": float64(19240), "msg": "no slots"}, nil},
+			expectedText:   []string{"", "natural language disabled"},
+			expectedJSON: `[{"code":19243,"message":"resume failed","reason":{"code":19240,"msg":"no slots"}},` +
+				`{"code":19222,"message":"disabled","retry":true,"reason":"natural language disabled"}]`,
+		},
+	}
+
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			_, descs, _ := parseN1QLError([]byte(`{"errors":` + tc.errors + `}`))
+			suite.Require().Len(descs, len(tc.expectedReason))
+
+			for i, desc := range descs {
+				suite.Assert().Equal(tc.expectedReason[i], desc.Reason)
+				suite.Assert().Equal(tc.expectedText[i], desc.ReasonText)
+			}
+
+			descsJSON, err := json.Marshal(descs)
+			suite.Require().NoError(err)
+			suite.Assert().JSONEq(tc.expectedJSON, string(descsJSON))
+
+			nErr := &N1QLError{InnerError: errors.New("query error"), Errors: descs}
+			suite.Assert().Contains(nErr.Error(), tc.expectedJSON)
+
+			errJSON, err := json.Marshal(nErr)
+			suite.Require().NoError(err)
+			suite.Assert().Contains(string(errJSON), tc.expectedJSON)
+		})
+	}
+}
+
+func (suite *UnitTestSuite) TestN1QLErrorStringReasonErrorResponse() {
+	body := []byte(`{"errors":[{"code":1191,"msg":"rate limited","reason":"too many requests"}],"status":"errors"}`)
+	resp := &HTTPResponse{
+		StatusCode: 429,
+		Body:       io.NopCloser(bytes.NewReader(body)),
+	}
+
+	nErr := parseN1QLErrorResp(nil, "SELECT 1", resp)
+	suite.Require().Len(nErr.Errors, 1)
+	suite.Assert().Equal(uint32(1191), nErr.Errors[0].Code)
+	suite.Assert().ErrorIs(nErr, ErrRateLimitedFailure)
 }

@@ -216,6 +216,11 @@ var (
 	ErrPreparedStatementFailure = errors.New("prepared statement failure")
 
 	ErrDMLFailure = errors.New("data service returned an error during execution of DML statement")
+
+	// ErrConversationalChatCurrentlyUnavailable indicates that the query node that a conversational query chat request
+	// was sent to has no live chat with the given chat id. It does not mean that the chat has ended, expired or has no
+	// persisted state.
+	ErrConversationalChatCurrentlyUnavailable = errors.New("conversational chat currently unavailable")
 )
 
 // Analytics Error Definitions RFC#58@15

@@ -156,10 +156,10 @@ func wrapN1QLError(req *httpRequest, statement string, err error, errBody string
 }
 
 type jsonN1QLError struct {
-	Code   uint32                 `json:"code"`
-	Msg    string                 `json:"msg"`
-	Reason map[string]interface{} `json:"reason"`
-	Retry  bool                   `json:"retry"`
+	Code   uint32          `json:"code"`
+	Msg    string          `json:"msg"`
+	Reason json.RawMessage `json:"reason"`
+	Retry  bool            `json:"retry"`
 }
 
 type jsonN1QLErrorResponse struct {
@@ -189,6 +189,17 @@ func extractN1QL12009Error(err N1QLErrorDesc) error {
 	}
 	return errDMLFailure
 
+}
+
+// n1qlErrorReasonCode returns the code of the query error nested in the reason of the given error, or 0 if the reason
+// is not a query error.
+func n1qlErrorReasonCode(desc N1QLErrorDesc) uint32 {
+	code, ok := desc.Reason["code"].(float64)
+	if !ok {
+		return 0
+	}
+
+	return uint32(code)
 }
 
 func parseN1QLErrorResp(req *httpRequest, statement string, resp *HTTPResponse) *N1QLError {
@@ -221,12 +232,23 @@ func parseN1QLError(respBody []byte) (string, []N1QLErrorDesc, error) {
 	parseErr = json.Unmarshal(rawRespParse.Errors, &respParse)
 	if parseErr == nil {
 		for _, jsonErr := range respParse {
-			errorDescs = append(errorDescs, N1QLErrorDesc{
+			desc := N1QLErrorDesc{
 				Code:    jsonErr.Code,
 				Message: jsonErr.Msg,
-				Reason:  jsonErr.Reason,
 				Retry:   jsonErr.Retry,
-			})
+			}
+
+			// The reason is usually an object but can also be a string, any other value is ignored.
+			if len(jsonErr.Reason) > 0 {
+				if err := json.Unmarshal(jsonErr.Reason, &desc.Reason); err != nil {
+					var reasonText string
+					if err := json.Unmarshal(jsonErr.Reason, &reasonText); err == nil {
+						desc.ReasonText = reasonText
+					}
+				}
+			}
+
+			errorDescs = append(errorDescs, desc)
 		}
 	}
 
@@ -336,6 +358,24 @@ func parseN1QLError(respBody []byte) (string, []N1QLErrorDesc, error) {
 			}
 		case 14:
 			err = errIndexFailure
+		case 19:
+			// Natural language (conversational query) errors, see RFC-86.
+			switch errCode {
+			case 19220, 19221, 19240:
+				err = errRateLimitedFailure
+			case 19222:
+				err = errFeatureNotAvailable
+			case 19226, 19228, 19246, 19257:
+				err = errInvalidArgument
+			case 19236:
+				err = errConversationalChatCurrentlyUnavailable
+			case 19241:
+				err = errAuthenticationFailure
+			case 19243:
+				if n1qlErrorReasonCode(firstErr) == 19240 {
+					err = errRateLimitedFailure
+				}
+			}
 		}
 	}
 	var rawErrors string
