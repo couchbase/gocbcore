@@ -962,7 +962,7 @@ func (suite *UnitTestSuite) TestN1QLEnhPreparedKnownQueryRetryPrepare4050() {
 
 	n1qlC := newN1QLQueryComponent(httpC, configC, newTracerComponent(&noopTracer{}, nil, "", true, &noopMeter{}, configC))
 
-	n1qlC.enhancedPreparedSupported = 1
+	n1qlC.enhancedPreparedSupported.Store(true)
 	n1qlC.queryCache.Put(n1qlQueryCacheStatementContext{Statement: "SELECT 1=1"}, &n1qlQueryCacheEntry{
 		name: "somename",
 	})
@@ -1015,7 +1015,7 @@ func (suite *UnitTestSuite) TestN1QLEnhPreparedKnownQueryFailReprepare() {
 
 	n1qlC := newN1QLQueryComponent(httpC, configC, newTracerComponent(&noopTracer{}, nil, "", true, &noopMeter{}, configC))
 
-	n1qlC.enhancedPreparedSupported = 1
+	n1qlC.enhancedPreparedSupported.Store(true)
 	n1qlC.queryCache.Put(n1qlQueryCacheStatementContext{Statement: "SELECT 1=1"}, &n1qlQueryCacheEntry{
 		name: "somename",
 	})
@@ -1597,7 +1597,7 @@ func (suite *UnitTestSuite) TestN1QLEnhPreparedDifferentiatesQueryContext() {
 
 	n1qlC := newN1QLQueryComponent(httpC, configC, newTracerComponent(&noopTracer{}, nil, "", true, &noopMeter{}, configC))
 
-	n1qlC.enhancedPreparedSupported = 1
+	n1qlC.enhancedPreparedSupported.Store(true)
 	n1qlC.queryCache.Put(n1qlQueryCacheStatementContext{Statement: "SELECT 1=1"}, &n1qlQueryCacheEntry{
 		name: "cluster_level_plan",
 	})
@@ -1853,4 +1853,59 @@ func (suite *UnitTestSuite) TestN1QLErrorStringReasonErrorResponse() {
 	suite.Require().Len(nErr.Errors, 1)
 	suite.Assert().Equal(uint32(1191), nErr.Errors[0].Code)
 	suite.Assert().ErrorIs(nErr, ErrRateLimitedFailure)
+}
+
+func (suite *UnitTestSuite) TestQueryCapabilityStatus() {
+	configC := new(mockConfigManager)
+	configC.On("AddConfigWatcher", mock.AnythingOfType("*gocbcore.n1qlQueryComponent"))
+
+	nqc := newN1QLQueryComponent(nil, configC, nil)
+	agi := (&AgentGroup{clusterAgent: &clusterAgent{n1ql: nqc}}).Internal()
+
+	suite.Assert().Equal(CapabilityStatusUnknown, agi.QueryCapabilityStatus(QueryCapabilityConversationalQuery))
+
+	nqc.OnNewRouteConfig(&routeConfig{
+		clusterCapabilitiesVer: []int{1},
+		clusterCapabilities: map[string][]string{
+			"n1ql": {"enhancedPreparedStatements", "readFromReplica"},
+		},
+	})
+	suite.Assert().Equal(CapabilityStatusUnsupported, agi.QueryCapabilityStatus(QueryCapabilityConversationalQuery))
+
+	nqc.OnNewRouteConfig(&routeConfig{
+		clusterCapabilitiesVer: []int{1},
+		clusterCapabilities: map[string][]string{
+			"n1ql": {"enhancedPreparedStatements", "readFromReplica", "conversationalQuery"},
+		},
+	})
+	suite.Assert().Equal(CapabilityStatusSupported, agi.QueryCapabilityStatus(QueryCapabilityConversationalQuery))
+}
+
+func (suite *UnitTestSuite) TestN1QLEnhancedPreparedSupportIsSticky() {
+	configC := new(mockConfigManager)
+	configC.On("AddConfigWatcher", mock.AnythingOfType("*gocbcore.n1qlQueryComponent"))
+
+	nqc := newN1QLQueryComponent(nil, configC, nil)
+	withoutCap := &routeConfig{clusterCapabilitiesVer: []int{1}, clusterCapabilities: map[string][]string{"n1ql": {}}}
+	withCap := &routeConfig{clusterCapabilitiesVer: []int{1}, clusterCapabilities: map[string][]string{"n1ql": {"enhancedPreparedStatements"}}}
+	cacheKey := n1qlQueryCacheStatementContext{Statement: "SELECT 1"}
+
+	suite.Assert().False(nqc.enhancedPreparedSupported.Load())
+
+	nqc.OnNewRouteConfig(withoutCap)
+	suite.Assert().False(nqc.enhancedPreparedSupported.Load())
+
+	// Becoming supported invalidates the prepared statement cache.
+	nqc.queryCache.Put(cacheKey, &n1qlQueryCacheEntry{})
+	nqc.OnNewRouteConfig(withCap)
+	suite.Assert().True(nqc.enhancedPreparedSupported.Load())
+	suite.Assert().Nil(nqc.queryCache.Get(cacheKey))
+
+	// Once supported it stays supported, and the cache is not invalidated again.
+	nqc.queryCache.Put(cacheKey, &n1qlQueryCacheEntry{})
+	nqc.OnNewRouteConfig(withCap)
+	suite.Assert().NotNil(nqc.queryCache.Get(cacheKey))
+	nqc.OnNewRouteConfig(withoutCap)
+	suite.Assert().True(nqc.enhancedPreparedSupported.Load())
+	suite.Assert().NotNil(nqc.queryCache.Get(cacheKey))
 }

@@ -388,10 +388,19 @@ func parseN1QLError(respBody []byte) (string, []N1QLErrorDesc, error) {
 }
 
 const (
-	//nolint:unused,deadcode,varcheck
-	useReplicaSupportLevelUnknown = uint32(iota)
-	useReplicaSupportLevelUnsupported
-	useReplicaSupportLevelSupported
+	queryCapSupportLevelUnknown = uint32(iota)
+	queryCapSupportLevelUnsupported
+	queryCapSupportLevelSupported
+)
+
+// QueryCapability represents a capability that the query service may support.
+// Internal: This should never be used and is not supported.
+type QueryCapability uint32
+
+const (
+	// QueryCapabilityConversationalQuery indicates support for conversational query.
+	// Internal: This should never be used and is not supported.
+	QueryCapabilityConversationalQuery QueryCapability = iota
 )
 
 type n1qlQueryComponent struct {
@@ -401,8 +410,9 @@ type n1qlQueryComponent struct {
 
 	queryCache *n1qlQueryCache
 
-	enhancedPreparedSupported uint32
-	useReplicaSupported       uint32
+	enhancedPreparedSupported    atomic.Bool
+	useReplicaSupported          atomic.Uint32
+	conversationalQuerySupported atomic.Uint32
 }
 
 type n1qlQueryCache struct {
@@ -476,16 +486,38 @@ func newN1QLQueryComponent(httpComponent httpComponentInterface, cfgMgr configMa
 
 func (nqc *n1qlQueryComponent) OnNewRouteConfig(cfg *routeConfig) {
 	if cfg.ContainsClusterCapability(1, "n1ql", "enhancedPreparedStatements") &&
-		atomic.CompareAndSwapUint32(&nqc.enhancedPreparedSupported, 0, 1) {
+		nqc.enhancedPreparedSupported.CompareAndSwap(false, true) {
 		logDebugf("Enabling enhanced prepared statement support")
 		// Once supported this can't be unsupported
 		nqc.queryCache.Invalidate()
 	}
 
 	if cfg.ContainsClusterCapability(1, "n1ql", "readFromReplica") {
-		atomic.StoreUint32(&nqc.useReplicaSupported, useReplicaSupportLevelSupported)
+		nqc.useReplicaSupported.Store(queryCapSupportLevelSupported)
 	} else {
-		atomic.StoreUint32(&nqc.useReplicaSupported, useReplicaSupportLevelUnsupported)
+		nqc.useReplicaSupported.Store(queryCapSupportLevelUnsupported)
+	}
+
+	if cfg.ContainsClusterCapability(1, "n1ql", "conversationalQuery") {
+		nqc.conversationalQuerySupported.Store(queryCapSupportLevelSupported)
+	} else {
+		nqc.conversationalQuerySupported.Store(queryCapSupportLevelUnsupported)
+	}
+}
+
+func (nqc *n1qlQueryComponent) capabilityStatus(cap QueryCapability) CapabilityStatus {
+	switch cap {
+	case QueryCapabilityConversationalQuery:
+		switch nqc.conversationalQuerySupported.Load() {
+		case queryCapSupportLevelSupported:
+			return CapabilityStatusSupported
+		case queryCapSupportLevelUnsupported:
+			return CapabilityStatusUnsupported
+		default:
+			return CapabilityStatusUnknown
+		}
+	default:
+		return CapabilityStatusUnsupported
 	}
 }
 
@@ -512,7 +544,7 @@ func (nqc *n1qlQueryComponent) N1QLQuery(opts N1QLQueryOptions, cb N1QLQueryCall
 	clientContextID := getMapValueString(payloadMap, "client_context_id", "")
 	readOnly := getMapValueBool(payloadMap, "readonly", false)
 	if _, ok := payloadMap["use_replica"]; ok {
-		if atomic.LoadUint32(&nqc.useReplicaSupported) == useReplicaSupportLevelUnsupported {
+		if nqc.useReplicaSupported.Load() == queryCapSupportLevelUnsupported {
 			return nil, wrapN1QLError(nil, "", wrapError(errFeatureNotAvailable, "use replica is not supported by this cluster version"), "", 0)
 		}
 	}
@@ -596,7 +628,7 @@ func (nqc *n1qlQueryComponent) executePrepared(ctx context.Context, cancel conte
 	clientContextID := getMapValueString(payloadMap, "client_context_id", "")
 	readOnly := getMapValueBool(payloadMap, "readonly", false)
 	if _, ok := payloadMap["use_replica"]; ok {
-		if atomic.LoadUint32(&nqc.useReplicaSupported) == useReplicaSupportLevelUnsupported {
+		if nqc.useReplicaSupported.Load() == queryCapSupportLevelUnsupported {
 			return nil, wrapN1QLError(nil, "", wrapError(errFeatureNotAvailable, "use replica is not supported by this cluster version"), "", 0)
 		}
 	}
@@ -608,7 +640,7 @@ func (nqc *n1qlQueryComponent) executePrepared(ctx context.Context, cancel conte
 
 	cachedStmt := nqc.queryCache.Get(statementCtx)
 
-	enhanced := atomic.LoadUint32(&nqc.enhancedPreparedSupported) == 1
+	enhanced := nqc.enhancedPreparedSupported.Load()
 
 	var req *httpRequest
 	if cachedStmt != nil {
