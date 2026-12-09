@@ -1551,6 +1551,55 @@ func (suite *UnitTestSuite) TestN1QLErrorCodes() {
 	}
 }
 
+func (suite *UnitTestSuite) TestParseN1QLErrorReason() {
+	tests := []struct {
+		name               string
+		body               string
+		expectedReason     map[string]interface{}
+		expectedReasonText string
+	}{
+		{
+			name:           "Object",
+			body:           `{"errors":[{"code":19243,"msg":"m","reason":{"code":19240,"message":"n"}}]}`,
+			expectedReason: map[string]interface{}{"code": float64(19240), "message": "n"},
+		},
+		{
+			name:               "String",
+			body:               `{"errors":[{"code":19243,"msg":"m","reason":"some reason"}]}`,
+			expectedReasonText: "some reason",
+		},
+		{
+			name: "Null",
+			body: `{"errors":[{"code":19243,"msg":"m","reason":null}]}`,
+		},
+		{
+			name: "Other",
+			body: `{"errors":[{"code":19243,"msg":"m","reason":5}]}`,
+		},
+	}
+
+	for _, tt := range tests {
+		suite.T().Run(tt.name, func(t *testing.T) {
+			_, descs, _ := parseN1QLError([]byte(tt.body))
+			require.Len(t, descs, 1)
+			assert.Equal(t, uint32(19243), descs[0].Code)
+			assert.Equal(t, "m", descs[0].Message)
+			assert.Equal(t, tt.expectedReason, descs[0].Reason)
+			assert.Equal(t, tt.expectedReasonText, descs[0].ReasonText)
+		})
+	}
+}
+
+func (suite *UnitTestSuite) TestN1QLErrorDescMarshalJSONReasonText() {
+	b, err := json.Marshal(N1QLErrorDesc{Code: 1, Message: "m", ReasonText: "r"})
+	suite.Require().NoError(err)
+	suite.Assert().JSONEq(`{"code":1,"message":"m","reason":"r"}`, string(b))
+
+	b, err = json.Marshal(N1QLErrorDesc{Code: 1, Message: "m", Reason: map[string]interface{}{"code": 2}})
+	suite.Require().NoError(err)
+	suite.Assert().JSONEq(`{"code":1,"message":"m","reason":{"code":2}}`, string(b))
+}
+
 func (suite *UnitTestSuite) TestN1QLEnhPreparedDifferentiatesQueryContext() {
 	body := []byte(`{"results":[]}`)
 	r := ioutil.NopCloser(bytes.NewReader(body))
