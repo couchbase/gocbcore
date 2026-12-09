@@ -1141,10 +1141,11 @@ func (suite *DCPTestSuite) TestNoValueCompressedDCP() {
 		docKeys[i] = fmt.Sprintf("compressed-novalue-test-%d", i)
 		setCh := make(chan error, 1)
 		_, err = opAgent.Set(SetOptions{
-			Key:      []byte(docKeys[i]),
-			Value:    compressedValue,
-			Datatype: uint8(memd.DatatypeFlagJSON) | uint8(memd.DatatypeFlagCompressed),
-			Deadline: time.Now().Add(10 * time.Second),
+			Key:           []byte(docKeys[i]),
+			Value:         compressedValue,
+			Datatype:      uint8(memd.DatatypeFlagJSON) | uint8(memd.DatatypeFlagCompressed),
+			Deadline:      time.Now().Add(10 * time.Second),
+			RetryStrategy: NewBestEffortRetryStrategy(nil),
 		}, func(result *StoreResult, err error) {
 			setCh <- err
 		})
