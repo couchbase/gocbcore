@@ -75,7 +75,7 @@ func (mux *columnarMux) OnNewRouteConfig(cfg *routeConfig) {
 	buffer.WriteString(fmt.Sprintln("Columnar muxer applying endpoints:"))
 	addEps("Columnar", endpoints)
 
-	logDebugf(buffer.String())
+	logDebugf("%s", buffer.String())
 
 	newColumnarMux := newColumnarClientMux(cfg, endpoints, oldHTTPMux.tlsConfig, oldHTTPMux.auth)
 

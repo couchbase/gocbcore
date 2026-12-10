@@ -41,19 +41,19 @@ jobs:
           - macos-26
 
         go-version:
-          - &go-version ${{ inputs.go-version || '1.26' }}
+          - &go-version ${{ inputs.go-version || '1.27' }}
 
         include:
           - runner: ubuntu-24.04
-            go-version: ${{ inputs.minimum-go-version || '1.23' }}
+            go-version: ${{ inputs.minimum-go-version || '1.26' }}
 
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
           cache: false
@@ -62,13 +62,7 @@ jobs:
         id: run-tests
         shell: bash
         run: |
-          # gotestsum v1.13.0 requires Go 1.24+
-          GOTESTSUM_VERSION=v1.13.0
-          GO_VERSION="$(go version | awk '{print $3}')"
-          if [[ "$(printf '%s\n' "$GO_VERSION" go1.24 | sort -V | head -n1)" != "go1.24" ]]; then
-            GOTESTSUM_VERSION=v1.12.2
-          fi
-          go install gotest.tools/gotestsum@$GOTESTSUM_VERSION
+          go install gotest.tools/gotestsum@v1.13.0
           # The race detector is not supported on windows/arm64
           RACE="-race"
           if [[ "$RUNNER_OS" == "Windows" && "$RUNNER_ARCH" == "ARM64" ]]; then
@@ -107,11 +101,11 @@ jobs:
       packages: read
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: *go-version
           cache: false

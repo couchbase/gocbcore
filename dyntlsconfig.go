@@ -28,7 +28,7 @@ func (config dynTLSConfig) MakeForHost(serverName string) (*tls.Config, error) {
 			newConfig.InsecureSkipVerify = false
 		} else {
 			newConfig.RootCAs = nil
-			newConfig.InsecureSkipVerify = true
+			newConfig.InsecureSkipVerify = true //nolint:gosec // G402: a nil root CA pool from the user-supplied provider means they opted out of verification.
 		}
 	}
 

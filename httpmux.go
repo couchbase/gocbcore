@@ -87,7 +87,7 @@ func (mux *httpMux) OnNewRouteConfig(cfg *routeConfig) {
 	addEps("GSI", endpoints.gsiEpList)
 	addEps("Backup", endpoints.backupEpList)
 
-	logDebugf(buffer.String())
+	logDebugf("%s", buffer.String())
 
 	newHTTPMux := newHTTPClientMux(cfg, endpoints, oldHTTPMux.tlsConfig, oldHTTPMux.auth, mux.breakerCfg)
 

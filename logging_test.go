@@ -13,19 +13,19 @@ func (suite *UnitTestSuite) TestLogRedaction() {
 		Level:    LogDebug,
 	}
 
-	if suite.Assert().NoError(sdklogger.Log(LogDebug, 1, redactUserData("sensitive user data"))) {
+	if suite.Assert().NoError(sdklogger.Log(LogDebug, 1, "%s", redactUserData("sensitive user data"))) {
 		suite.Assert().Equal("<ud>sensitive user data</ud>\n", logs.String())
 	}
 
 	logs.Reset()
 
-	if suite.Assert().NoError(sdklogger.Log(LogDebug, 1, redactMetaData("sensitive meta data"))) {
+	if suite.Assert().NoError(sdklogger.Log(LogDebug, 1, "%s", redactMetaData("sensitive meta data"))) {
 		suite.Assert().Equal("<md>sensitive meta data</md>\n", logs.String())
 	}
 
 	logs.Reset()
 
-	if suite.Assert().NoError(sdklogger.Log(LogDebug, 1, redactSystemData("sensitive system data"))) {
+	if suite.Assert().NoError(sdklogger.Log(LogDebug, 1, "%s", redactSystemData("sensitive system data"))) {
 		suite.Assert().Equal("<sd>sensitive system data</sd>\n", logs.String())
 	}
 }
