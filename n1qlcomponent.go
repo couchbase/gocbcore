@@ -324,7 +324,6 @@ func parseN1QLError(respBody []byte) (string, []N1QLErrorDesc, error) {
 }
 
 const (
-	//nolint:unused,deadcode,varcheck
 	useReplicaSupportLevelUnknown = uint32(iota)
 	useReplicaSupportLevelUnsupported
 	useReplicaSupportLevelSupported

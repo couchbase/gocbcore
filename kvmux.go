@@ -1035,7 +1035,7 @@ func (mux *kvMux) newKVMuxState(cfg *routeConfig, tlsConfig *dynTLSConfig, authM
 		buffer.WriteString(fmt.Sprintf("  - %s\n", ep.Address)) //nolint:staticcheck // QF1012
 	}
 
-	logDebugf(buffer.String())
+	logDebugf("%s", buffer.String())
 
 	pipelines := make([]*memdPipeline, len(kvServerList))
 	for i, endpoint := range kvServerList {
