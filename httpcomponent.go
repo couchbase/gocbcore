@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand"
 	"net"
@@ -237,7 +238,19 @@ func (hc *httpComponent) doHTTPRequestAttempt(req *httpRequest, generator *httpR
 		Address:  req.Endpoint,
 		NodeUUID: req.NodeUUID,
 	}
-	if state.endpoint.Address == "" {
+	if state.endpoint.Address == "" && req.NodeUUID != "" {
+		var err error
+		state.endpoint, err = hc.endpointForNodeUUID(req.Service, req.NodeUUID)
+		if err != nil {
+			return nil, false, err
+		}
+	} else if state.endpoint.Address == "" && req.RequireNodeAffinity {
+		var err error
+		state.endpoint, err = hc.randomEndpointWithNodeAffinity(req.Service, state.denylist)
+		if err != nil {
+			return nil, false, err
+		}
+	} else if state.endpoint.Address == "" {
 		var err error
 		state.endpoint, err = hc.randomEndpoint(req.Service, state.denylist)
 		if err != nil {
@@ -249,6 +262,7 @@ func (hc *httpComponent) doHTTPRequestAttempt(req *httpRequest, generator *httpR
 			return nil, false, err
 		}
 	}
+
 	var creds authCreds
 	if req.Username == "" && req.Password == "" {
 		auth := hc.muxer.Auth()
@@ -311,11 +325,18 @@ func (hc *httpComponent) doHTTPRequestAttempt(req *httpRequest, generator *httpR
 
 	dSpan := hc.tracer.StartHTTPDispatchSpan(req, spanNameDispatchToServer)
 	logSchedf("Writing HTTP request to %s ID=%s", hreq.URL, req.UniqueID)
+	prevDispatchNodeUUID := req.dispatchNodeUUID
+	req.dispatchNodeUUID = state.endpoint.NodeUUID
 	// we can't close the body of this response as it's long-lived beyond the function
 	hresp, err := hc.cli.Do(hreq) //nolint:bodyclose
 	hc.tracer.StopHTTPDispatchSpan(dSpan, hreq, state.endpoint.CanonicalAddress, req.UniqueID, req.RetryAttempts())
 	if err != nil {
 		logDebugf("Received HTTP Response for ID=%s, errored: %v", req.UniqueID, err)
+
+		if netErr, ok := errors.AsType[*net.OpError](err); ok && netErr.Op == "dial" {
+			// The request cannot have reached this node, so keep the node that an earlier attempt may have reached.
+			req.dispatchNodeUUID = prevDispatchNodeUUID
+		}
 
 		// We check for net errors first, an i/o timeout can satisfy the DeadlineExceeded check and then we'd end
 		// up returning an i/o timeout error to the user.
@@ -483,6 +504,20 @@ func (hc *httpComponent) randomEndpoint(service ServiceType, denylist []string) 
 	return endpoint, err
 }
 
+// randomEndpointWithNodeAffinity returns a random endpoint for the given service, which identifies a single node. Only
+// the query service is supported.
+func (hc *httpComponent) randomEndpointWithNodeAffinity(service ServiceType, denylist []string) (routeEndpoint, error) {
+	var endpoint routeEndpoint
+	var err error
+	switch service {
+	case N1qlService:
+		endpoint, err = hc.getN1qlEpWithNodeAffinity(denylist)
+	default:
+		err = wrapError(errInvalidArgument, "node affinity is only supported for the query service")
+	}
+	return endpoint, err
+}
+
 func (hc *httpComponent) checkEndpointAddressExists(service ServiceType, address string) error {
 	var err error
 	switch service {
@@ -504,6 +539,20 @@ func (hc *httpComponent) checkEndpointAddressExists(service ServiceType, address
 		err = hc.validateEndpointAddress(address, hc.muxer.BackupEps())
 	}
 	return err
+}
+
+// endpointForNodeUUID returns the endpoint for the given service on the node with the given node UUID. Only the query
+// service is supported.
+func (hc *httpComponent) endpointForNodeUUID(service ServiceType, nodeUUID string) (routeEndpoint, error) {
+	var endpoint routeEndpoint
+	var err error
+	switch service {
+	case N1qlService:
+		endpoint, err = hc.getN1qlEpForNodeUUID(nodeUUID)
+	default:
+		err = wrapError(errInvalidArgument, "node uuid routing is only supported for the query service")
+	}
+	return endpoint, err
 }
 
 func (hc *httpComponent) maybeWait(req *httpRequest, retryReason RetryReason, err error, start time.Time, endpoint string, returnOriginalOnTimeout bool) error {
@@ -557,6 +606,14 @@ func (hc *httpComponent) getCapiEp(denylist []string) (routeEndpoint, error) {
 
 func (hc *httpComponent) getN1qlEp(denylist []string) (routeEndpoint, error) {
 	return randFromServiceEndpoints(hc.muxer.N1qlEps(), denylist)
+}
+
+func (hc *httpComponent) getN1qlEpForNodeUUID(nodeUUID string) (routeEndpoint, error) {
+	return nodeUUIDFromServiceEndpoints(hc.muxer.N1qlEps(), nodeUUID)
+}
+
+func (hc *httpComponent) getN1qlEpWithNodeAffinity(denylist []string) (routeEndpoint, error) {
+	return randFromServiceEndpointsWithNodeAffinity(hc.muxer.N1qlEps(), denylist)
 }
 
 func (hc *httpComponent) getFtsEp(denylist []string) (routeEndpoint, error) {
@@ -730,6 +787,59 @@ func inDenyList(ep routeEndpoint, denylist []string) bool {
 		if ep.Address == b {
 			return true
 		}
+	}
+
+	return false
+}
+
+func nodeUUIDFromServiceEndpoints(endpoints []routeEndpoint, nodeUUID string) (routeEndpoint, error) {
+	if hasSharedNodeAddress(endpoints) {
+		// The same host & port are used for multiple node UUIDs so we cannot guarantee which node the request will
+		// reach.
+		return routeEndpoint{}, errNodeAffinityNotAvailable()
+	}
+
+	for _, ep := range endpoints {
+		if ep.NodeUUID == nodeUUID {
+			return ep, nil
+		}
+	}
+
+	return routeEndpoint{}, wrapError(errInvalidServer, fmt.Sprintf("no endpoint found for node UUID %s", nodeUUID))
+}
+
+func randFromServiceEndpointsWithNodeAffinity(endpoints []routeEndpoint, denylist []string) (routeEndpoint, error) {
+	if hasSharedNodeAddress(endpoints) {
+		// The same host & port are used for multiple node UUIDs so later requests could not be routed to the node
+		// that this request reaches.
+		return routeEndpoint{}, errNodeAffinityNotAvailable()
+	}
+
+	// An endpoint without a node UUID cannot be routed to again, e.g. if the config was built before the node UUID
+	// was known.
+	withNodeUUID := make([]routeEndpoint, 0, len(endpoints))
+	for _, ep := range endpoints {
+		if ep.NodeUUID != "" {
+			withNodeUUID = append(withNodeUUID, ep)
+		}
+	}
+
+	return randFromServiceEndpoints(withNodeUUID, denylist)
+}
+
+func errNodeAffinityNotAvailable() error {
+	return wrapError(errFeatureNotAvailable, "node UUID affinity is not possible when other node UUIDs use the same address")
+}
+
+// hasSharedNodeAddress reports whether any of the endpoints with different node UUIDs have the same address, as
+// happens when the query service is accessed through a single address when using Private Links.
+func hasSharedNodeAddress(endpoints []routeEndpoint) bool {
+	nodeUUIDs := make(map[string]string, len(endpoints))
+	for _, ep := range endpoints {
+		if nodeUUID, ok := nodeUUIDs[ep.Address]; ok && nodeUUID != ep.NodeUUID {
+			return true
+		}
+		nodeUUIDs[ep.Address] = ep.NodeUUID
 	}
 
 	return false
