@@ -65,7 +65,12 @@ func (r *queryStreamer) Err() error {
 }
 
 // EarlyMetadata returns the value (or nil) of an attribute from a query metadata before the query has completed.
+// It returns nil once the stream has finished, as the streamer is no longer available.
 func (r *queryStreamer) EarlyMetadata(key string) json.RawMessage {
+	if r.streamer == nil {
+		return nil
+	}
+
 	return r.streamer.EarlyAttrib(key)
 }
 
