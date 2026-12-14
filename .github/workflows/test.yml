@@ -33,6 +33,8 @@ jobs:
       fail-fast: false
       matrix:
         runner:
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
           - ubuntu-24.04
           - ubuntu-24.04-arm
           - windows-2025-vs2026
@@ -44,7 +46,7 @@ jobs:
           - &go-version ${{ inputs.go-version || '1.27' }}
 
         include:
-          - runner: ubuntu-24.04
+          - runner: ubuntu-26.04
             go-version: ${{ inputs.minimum-go-version || '1.26' }}
 
     runs-on: ${{ matrix.runner }}
@@ -95,7 +97,7 @@ jobs:
           - standard
           - dcp
 
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
 
     permissions:
       packages: read
