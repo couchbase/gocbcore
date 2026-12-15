@@ -4,10 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/google/uuid"
 	"log"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/couchbase/gocbcore/v10/memd"
 )
@@ -897,6 +898,98 @@ func (suite *StandardTestSuite) TestTransactionsInsertRemoveEarlySerialize() {
 	suite.Require().Nil(err, "commit failed")
 
 	suite.assertStagedDoc(string(docId), "", nil, true, agent, opHarness)
+}
+
+// Once an attempt has been serialized it has been handed over (e.g. to the query service), so any further operations on
+// the original attempt must fail rather than writing an ATR entry or staging a mutation that nothing will commit.
+func (suite *StandardTestSuite) TestTransactionsOpAfterSerializeFails() {
+	suite.EnsureSupportsFeature(TestFeatureTransactions)
+	agent, _ := suite.GetAgentAndHarness()
+
+	_, txn := suite.initTransactionAndAttempt(agent)
+
+	_, err := testBlkSerialize(txn)
+	suite.Require().NoError(err)
+
+	_, err = testBlkInsert(txn, TransactionInsertOptions{
+		Agent:          agent,
+		ScopeName:      suite.ScopeName,
+		CollectionName: suite.CollectionName,
+		Key:            []byte(uuid.NewString()),
+		Value:          []byte(`{"name":"mike"}`),
+	})
+	var tofErr *TransactionOperationFailedError
+	suite.Require().ErrorAs(err, &tofErr)
+	suite.Assert().ErrorIs(tofErr.InternalUnwrap(), ErrIllegalState)
+	suite.Assert().False(tofErr.Retry())
+	suite.Assert().True(tofErr.Rollback())
+	suite.Assert().False(txn.CanCommit())
+}
+
+// A commit on the original attempt after it has been serialized would act on a stale view of the transaction, so must
+// fail and leave the staged mutation alone.
+func (suite *StandardTestSuite) TestTransactionsCommitAfterSerializeFails() {
+	suite.EnsureSupportsFeature(TestFeatureTransactions)
+	agent, opHarness := suite.GetAgentAndHarness()
+
+	_, txn := suite.initTransactionAndAttempt(agent)
+
+	docID := uuid.NewString()
+	docValue := []byte(`{"name":"mike"}`)
+	_, err := testBlkInsert(txn, TransactionInsertOptions{
+		Agent:          agent,
+		ScopeName:      suite.ScopeName,
+		CollectionName: suite.CollectionName,
+		Key:            []byte(docID),
+		Value:          docValue,
+	})
+	suite.Require().NoError(err)
+
+	_, err = testBlkSerialize(txn)
+	suite.Require().NoError(err)
+
+	err = testBlkCommit(txn)
+	var tofErr *TransactionOperationFailedError
+	suite.Require().ErrorAs(err, &tofErr)
+	suite.Assert().ErrorIs(tofErr.InternalUnwrap(), ErrIllegalState)
+
+	suite.assertStagedDoc(docID, jsonMutationInsert, docValue, true, agent, opHarness)
+}
+
+// Rejecting operations on a serialized attempt must not advertise rollback once it is prohibited, e.g. after the new
+// owner has committed and the attempt's state has been updated to reflect that, as gocb does after a query mode commit.
+func (suite *StandardTestSuite) TestTransactionsOpAfterSerializeKeepsRollbackProhibition() {
+	suite.EnsureSupportsFeature(TestFeatureTransactions)
+	agent, _ := suite.GetAgentAndHarness()
+
+	_, txn := suite.initTransactionAndAttempt(agent)
+
+	_, err := testBlkSerialize(txn)
+	suite.Require().NoError(err)
+
+	insert := func() *TransactionOperationFailedError {
+		_, err := testBlkInsert(txn, TransactionInsertOptions{
+			Agent:          agent,
+			ScopeName:      suite.ScopeName,
+			CollectionName: suite.CollectionName,
+			Key:            []byte(uuid.NewString()),
+			Value:          []byte(`{"name":"mike"}`),
+		})
+		var tofErr *TransactionOperationFailedError
+		suite.Require().ErrorAs(err, &tofErr)
+		return tofErr
+	}
+
+	txn.UpdateState(TransactionUpdateStateOptions{ShouldNotRollback: true})
+	tofErr := insert()
+	suite.Assert().ErrorIs(tofErr.InternalUnwrap(), ErrIllegalState)
+	suite.Assert().Contains(tofErr.Error(), "has been serialized")
+	suite.Assert().False(tofErr.Rollback())
+
+	txn.UpdateState(TransactionUpdateStateOptions{State: TransactionAttemptStateCompleted})
+	tofErr = insert()
+	suite.Assert().Contains(tofErr.Error(), "already committed")
+	suite.Assert().False(tofErr.Rollback())
 }
 
 func (suite *StandardTestSuite) serializeUnserializeTxn(txns *TransactionsManager, txn *Transaction) *Transaction {
