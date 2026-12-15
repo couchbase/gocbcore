@@ -48,6 +48,8 @@ type transactionAttempt struct {
 	atrCollectionName string
 	atrKey            []byte
 
+	serialized bool
+
 	lock  asyncMutex
 	opsWg asyncWaitGroup
 
@@ -273,13 +275,17 @@ func (t *transactionAttempt) Serialize(cb func([]byte, error)) error {
 			res.Mutations = []jsonSerializedMutation{}
 		}
 
-		unlock()
-
 		resBytes, err := json.Marshal(res)
 		if err != nil {
+			unlock()
 			cb(nil, err)
 			return
 		}
+
+		// Set under the same lock acquisition as the snapshot above, so that any operation which has not yet
+		// started will be rejected rather than silently running against an attempt that now belongs to someone else.
+		t.serialized = true
+		unlock()
 
 		cb(resBytes, nil)
 	})

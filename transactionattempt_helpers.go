@@ -56,6 +56,24 @@ func (t *transactionAttempt) waitForOpsAndLock(cb func(unlock func())) {
 	tryWaitAndLock()
 }
 
+// checkNotSerializedLocked fails once Serialize has handed this attempt over to another owner (in practice, the query
+// service via BEGIN WORK). That owner never learns about anything done here, so an operation could write ATR entries or
+// staged mutations that are never committed, and a commit or rollback would act on a stale view of the transaction.
+// Whether rollback is permitted is left unchanged, so that the new owner can still be asked to roll back.
+func (t *transactionAttempt) checkNotSerializedLocked() *TransactionOperationFailedError {
+	if !t.serialized {
+		return nil
+	}
+
+	return t.operationFailed(operationFailedDef{
+		Cerr: classifyError(
+			wrapError(ErrIllegalState, "transaction attempt has been serialized and can no longer be used")),
+		ShouldNotRetry:    true,
+		ShouldNotRollback: !t.ShouldRollback(),
+		Reason:            TransactionErrorReasonTransactionFailed,
+	})
+}
+
 func (t *transactionAttempt) checkCanPerformOpLocked() *TransactionOperationFailedError {
 	switch t.state {
 	case TransactionAttemptStateNothingWritten:
@@ -98,6 +116,10 @@ func (t *transactionAttempt) checkCanPerformOpLocked() *TransactionOperationFail
 			ShouldNotRollback: true,
 			Reason:            TransactionErrorReasonTransactionFailed,
 		})
+	}
+
+	if err := t.checkNotSerializedLocked(); err != nil {
+		return err
 	}
 
 	stateBits := atomic.LoadUint32(&t.stateBits)
@@ -156,6 +178,10 @@ func (t *transactionAttempt) checkCanCommitRollbackLocked() *TransactionOperatio
 			ShouldNotRollback: true,
 			Reason:            TransactionErrorReasonTransactionFailed,
 		})
+	}
+
+	if err := t.checkNotSerializedLocked(); err != nil {
+		return err
 	}
 
 	return nil
@@ -696,6 +722,13 @@ func (t *transactionAttempt) ensureCleanUpRequest() {
 	if t.hasCleanupRequest {
 		t.lock.UnlockSync()
 		t.logger.logInfof(t.id, "Attempt already created cleanup request, will not add cleanup request")
+		return
+	}
+
+	if t.serialized {
+		// Whoever the attempt was serialized for (e.g. the query service) is now responsible for cleaning it up.
+		t.lock.UnlockSync()
+		t.logger.logInfof(t.id, "Attempt has been serialized, will not add cleanup request")
 		return
 	}
 
