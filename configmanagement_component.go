@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/couchbase/gocbcore/v10/memd"
@@ -12,6 +14,8 @@ import (
 type configManagementComponent struct {
 	useSSL      bool
 	networkType string
+
+	loggedNetworkSelection bool
 
 	seedNodeAddr      string
 	localLoopbackAddr *localLoopbackAddress
@@ -101,13 +105,23 @@ func (cm *configManagementComponent) onNewConfig(cfg *cfgBucket) bool {
 	if cm.seenConfig {
 		routeCfg = cfg.BuildRouteConfig(cm.useSSL, cm.networkType, false, cm.localLoopbackAddr)
 	} else {
-		routeCfg = cm.buildFirstRouteConfig(cfg, cm.useSSL)
+		// Until the first selection, networkType is the user's setting.
+		networkSetting := cm.networkType
+		var reason string
+		routeCfg, reason = cm.buildFirstRouteConfig(cfg, cm.useSSL)
 		if routeCfg == nil {
 			cm.configLock.Unlock()
 			// If the routeCfg isn't valid then ignore it.
 			return false
 		}
-		logDebugf("Using network type %s for connections", cm.networkType)
+		if !cm.loggedNetworkSelection && reason != "" {
+			cm.loggedNetworkSelection = true
+			if msg, networkIsMissing := networkSelectionMessage(cfg, networkSetting, cm.networkType, reason); networkIsMissing {
+				logWarnf("%s", msg)
+			} else {
+				logInfof("%s", msg)
+			}
+		}
 	}
 	if !routeCfg.IsValid() {
 		cm.configLock.Unlock()
@@ -342,7 +356,9 @@ func (cm *configManagementComponent) canUpdateRouteConfig(cfg *routeConfig) bool
 	return true
 }
 
-func (cm *configManagementComponent) buildFirstRouteConfig(config *cfgBucket, useSSL bool) *routeConfig {
+// buildFirstRouteConfig selects the network to use and builds the route config for it. It also returns the reason why
+// the network was selected. It is empty if the config was ignored before a network was selected.
+func (cm *configManagementComponent) buildFirstRouteConfig(config *cfgBucket, useSSL bool) (*routeConfig, string) {
 	if cm.seedNodeAddr != "" {
 		for _, node := range config.NodesExt {
 			if node.ThisNode {
@@ -356,11 +372,11 @@ func (cm *configManagementComponent) buildFirstRouteConfig(config *cfgBucket, us
 
 		if cm.localLoopbackAddr == nil {
 			logWarnf("Ignoring config, nodesExt entry contained no thisNode node")
-			return &routeConfig{}
+			return &routeConfig{}, ""
 		}
 	}
 	if cm.networkType != "" && cm.networkType != "auto" {
-		return config.BuildRouteConfig(useSSL, cm.networkType, true, cm.localLoopbackAddr)
+		return config.BuildRouteConfig(useSSL, cm.networkType, true, cm.localLoopbackAddr), "set by the user"
 	}
 
 	defaultRouteConfig := config.BuildRouteConfig(useSSL, "default", true, cm.localLoopbackAddr)
@@ -391,7 +407,7 @@ func (cm *configManagementComponent) buildFirstRouteConfig(config *cfgBucket, us
 		}
 		if srcInDefaultConfig {
 			cm.networkType = "default"
-			return defaultRouteConfig
+			return defaultRouteConfig, "a seed node matched one of them"
 		}
 	}
 
@@ -399,12 +415,47 @@ func (cm *configManagementComponent) buildFirstRouteConfig(config *cfgBucket, us
 	externalRouteCfg := config.BuildRouteConfig(useSSL, "external", true, cm.localLoopbackAddr)
 	if externalRouteCfg.IsValid() {
 		cm.networkType = "external"
-		return externalRouteCfg
+		return externalRouteCfg, `no seed node matched the default addresses, so using the "external" addresses`
 	}
 
 	// If all else fails, default to the implicit default config
 	cm.networkType = "default"
-	return defaultRouteConfig
+	return defaultRouteConfig, "no seed node matched any address, so using the default"
+}
+
+// networkSelectionMessage describes the network selected for the first config. setting is the user's network setting,
+// selected the network selected and reason why it was selected. The bool is true if the selected network is not in the
+// config, which happens when the user sets a network name the cluster does not have.
+func networkSelectionMessage(cfg *cfgBucket, setting, selected, reason string) (string, bool) {
+	available := []string{"default"}
+	for _, node := range cfg.NodesExt {
+		for name := range node.AltAddresses {
+			if !slices.Contains(available, name) {
+				available = append(available, name)
+			}
+		}
+	}
+	slices.Sort(available[1:])
+	quoted := make([]string, len(available))
+	for i, name := range available {
+		quoted[i] = fmt.Sprintf("%q", name)
+	}
+
+	if setting == "" {
+		setting = "auto"
+	}
+	missing := !slices.Contains(available, selected)
+	if missing {
+		reason = fmt.Sprintf("no addresses named %q are in the config", selected)
+	}
+
+	var bucket string
+	if cfg.Name != "" {
+		bucket = " for bucket " + maybeRedactMetaData(cfg.Name)
+	}
+
+	return fmt.Sprintf("Using the cluster's %q addresses to connect%s (network=%s): %s.  Available: %s",
+		selected, bucket, setting, reason, strings.Join(quoted, ", ")), missing
 }
 
 func (cm *configManagementComponent) NetworkType() string {

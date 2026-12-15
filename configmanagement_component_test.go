@@ -366,6 +366,10 @@ func (suite *UnitTestSuite) TestAlternateAddressesExternalConfigNoPorts() {
 }
 
 func (suite *UnitTestSuite) TestAlternateAddressesInvalidConfig() {
+	// The network is not in the config, which is logged as a warning.
+	globalTestLogger.SuppressWarnings(true)
+	defer globalTestLogger.SuppressWarnings(false)
+
 	cfgBk := suite.loadConfigFromFile("testdata/bucket_config_with_external_addresses.json")
 
 	mgr := &testRouteConfigMgr{}
@@ -494,4 +498,61 @@ func (suite *UnitTestSuite) TestConfigWithAppTelemetry() {
 
 	suite.Assert().ElementsMatch(expectedNonSSLEndpoints, mgr.cfg.appTelemetryEpList.NonSSLEndpoints)
 	suite.Assert().ElementsMatch(expectedSSLEndpoints, mgr.cfg.appTelemetryEpList.SSLEndpoints)
+}
+
+func (suite *UnitTestSuite) TestNetworkSelectionMessage() {
+	type tCase struct {
+		name            string
+		networkType     string
+		seed            string
+		expectedMsg     string
+		expectedMissing bool
+	}
+	testCases := []tCase{
+		{
+			name:        "auto matched default",
+			networkType: "auto",
+			seed:        "172.17.0.4:11210",
+			expectedMsg: `Using the cluster's "default" addresses to connect for bucket default (network=auto): ` +
+				`a seed node matched one of them.  Available: "default", "external"`,
+		},
+		{
+			name:        "auto fell back to external",
+			networkType: "",
+			seed:        "192.168.132.234:32799",
+			expectedMsg: `Using the cluster's "external" addresses to connect for bucket default (network=auto): ` +
+				`no seed node matched the default addresses, so using the "external" addresses.  ` +
+				`Available: "default", "external"`,
+		},
+		{
+			name:        "set by the user",
+			networkType: "external",
+			seed:        "192.168.132.234:32799",
+			expectedMsg: `Using the cluster's "external" addresses to connect for bucket default (network=external): ` +
+				`set by the user.  Available: "default", "external"`,
+		},
+		{
+			name:        "set by the user but not in the config",
+			networkType: "custom1",
+			seed:        "192.168.132.234:32799",
+			expectedMsg: `Using the cluster's "custom1" addresses to connect for bucket default (network=custom1): ` +
+				`no addresses named "custom1" are in the config.  Available: "default", "external"`,
+			expectedMissing: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			cfgBk := suite.loadConfigFromFile("testdata/bucket_config_with_external_addresses.json")
+			cfgManager := newConfigManager(configManagerProperties{
+				NetworkType:  tc.networkType,
+				SrcMemdAddrs: []routeEndpoint{{Address: tc.seed}},
+			})
+			_, reason := cfgManager.buildFirstRouteConfig(cfgBk, false)
+
+			msg, missing := networkSelectionMessage(cfgBk, tc.networkType, cfgManager.networkType, reason)
+			suite.Assert().Equal(tc.expectedMsg, msg)
+			suite.Assert().Equal(tc.expectedMissing, missing)
+		})
+	}
 }

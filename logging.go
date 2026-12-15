@@ -37,6 +37,13 @@ func redactMetaData(v interface{}) string {
 	return fmt.Sprintf("<md>%v</md>", v)
 }
 
+func maybeRedactMetaData(v interface{}) string {
+	if isLogRedactionLevelFull() {
+		return redactMetaData(v)
+	}
+	return fmt.Sprintf("%v", v)
+}
+
 func redactSystemData(v interface{}) string {
 	return fmt.Sprintf("<sd>%v</sd>", v)
 }
