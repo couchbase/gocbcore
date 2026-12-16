@@ -428,3 +428,47 @@ func (suite *UnitTestSuite) TestTelemetryWebsocketClientRetriesWhenAuthHeaderFai
 	fail.Store(false)
 	suite.waitForLogLine(logs, LogInfo, "Connected to app telemetry endpoint "+address+" (from cluster config)")
 }
+
+func (suite *UnitTestSuite) TestTelemetryEndpointsGetAuthHeaderJWT() {
+	suite.Run("token", func() {
+		eps := telemetryEndpoints{auth: JWTAuthProvider{Token: "token"}}
+		header, err := eps.getAuthHeader("ws://localhost:8091")
+		suite.Require().NoError(err)
+		suite.Assert().Equal("Bearer token", header.Get("Authorization"))
+	})
+
+	suite.Run("empty token", func() {
+		eps := telemetryEndpoints{auth: JWTAuthProvider{}}
+		_, err := eps.getAuthHeader("ws://localhost:8091")
+		suite.Require().ErrorIs(err, errInvalidCredentials)
+	})
+}
+
+func (suite *UnitTestSuite) TestTelemetryWebsocketClientSendsJWT() {
+	authHeaderCh := make(chan string, 1)
+	serverDone := make(chan struct{})
+	srv, address := suite.newTelemetryTestServer(func(conn *websocket.Conn, r *http.Request) {
+		select {
+		case authHeaderCh <- r.Header.Get("Authorization"):
+		default:
+		}
+		<-serverDone
+	})
+	defer srv.Close()
+	defer close(serverDone)
+
+	client := newTelemetryWebsocketClient(time.Second, time.Hour, time.Second, func() string { return "" })
+	defer suite.closeTelemetryClient(client)
+	client.endpoints = telemetryEndpoints{
+		epList: []routeEndpoint{{Address: address}},
+		auth:   JWTAuthProvider{Token: "token"},
+	}
+	client.connectIfNotStarted()
+
+	select {
+	case authHeader := <-authHeaderCh:
+		suite.Assert().Equal("Bearer token", authHeader)
+	case <-time.After(10 * time.Second):
+		suite.T().Fatal("timed out waiting for the telemetry connection")
+	}
+}
