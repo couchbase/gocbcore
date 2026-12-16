@@ -32,6 +32,10 @@ func (c *noopTelemetryClient) updateEndpoints(telemetryEndpoints) {
 	return
 }
 
+func (c *noopTelemetryClient) hasFixedEndpoints() bool {
+	return false
+}
+
 func createAgentWithTelemetryReporter(reporter *TelemetryReporter) (*Agent, error) {
 	cfg := makeAgentConfig(globalTestConfig)
 	cfg.BucketName = globalTestConfig.BucketName

@@ -48,6 +48,13 @@ func redactSystemData(v interface{}) string {
 	return fmt.Sprintf("<sd>%v</sd>", v)
 }
 
+func maybeRedactSystemData(v interface{}) string {
+	if isLogRedactionLevelFull() {
+		return redactSystemData(v)
+	}
+	return fmt.Sprintf("%v", v)
+}
+
 // LogRedactLevel specifies the degree with which to redact the logs.
 type LogRedactLevel int
 

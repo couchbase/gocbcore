@@ -150,6 +150,10 @@ func (w *telemetryWebsocketClient) connectionInitiated() bool {
 	return w.connInitiated.Load()
 }
 
+func (w *telemetryWebsocketClient) hasFixedEndpoints() bool {
+	return w.fixedEndpoints
+}
+
 func (w *telemetryWebsocketClient) updateEndpoints(endpoints telemetryEndpoints) {
 	if w.fixedEndpoints {
 		// We shouldn't get here (telemetry components will not be listening to config updates in this case), but if
@@ -163,7 +167,7 @@ func (w *telemetryWebsocketClient) updateEndpoints(endpoints telemetryEndpoints)
 }
 
 func (w *telemetryWebsocketClient) connectIfNotStarted() {
-	props, ok := w.createConnectionAttemptProps(true)
+	props, ok := w.createConnectionAttemptProps(false)
 	if !ok {
 		return
 	}
@@ -172,17 +176,19 @@ func (w *telemetryWebsocketClient) connectIfNotStarted() {
 }
 
 type telemetryWebsocketClientConnectionProps struct {
-	address   string
-	header    http.Header
-	tlsConfig *tls.Config
+	address string
+	// endpoints is the endpoint set address was picked from. The auth header and TLS config are made from it.
+	endpoints telemetryEndpoints
 }
 
-func (w *telemetryWebsocketClient) createConnectionAttemptProps(withShouldConnectCheck bool) (telemetryWebsocketClientConnectionProps, bool) {
+// createConnectionAttemptProps picks the endpoint for a connection attempt. isRetry is true if it is called by the
+// connection loop, which already holds connInitiated, to retry.
+func (w *telemetryWebsocketClient) createConnectionAttemptProps(isRetry bool) (telemetryWebsocketClientConnectionProps, bool) {
 	w.endpointLookupMutex.Lock()
 	defer w.endpointLookupMutex.Unlock()
 
-	// If this function is called by an active connection attempt loop, as part of a retry, we shouldn't do this check.
-	if withShouldConnectCheck {
+	// Only one connection loop may run. A retry is made by the loop that holds connInitiated.
+	if !isRetry {
 		shouldConnect := w.connInitiated.CompareAndSwap(false, true)
 		if !shouldConnect {
 			return telemetryWebsocketClientConnectionProps{}, false
@@ -191,26 +197,13 @@ func (w *telemetryWebsocketClient) createConnectionAttemptProps(withShouldConnec
 
 	address, ok := w.endpoints.selectEndpoint(w.lastEndpointAddress)
 	if !ok {
-		logDebugf("No app telemetry endpoints available")
-		w.connInitiated.Store(false)
-		return telemetryWebsocketClientConnectionProps{}, false
-	}
-
-	var header http.Header
-	var err error
-	if !w.fixedEndpoints {
-		header, err = w.endpoints.getAuthHeader(address)
-		if err != nil {
-			w.connInitiated.Store(false)
-			logWarnf("Failed to create auth header for telemetry reporting: %v", err)
-			return telemetryWebsocketClientConnectionProps{}, false
+		if isRetry {
+			// There were endpoints when the connection loop started.
+			logInfof("App telemetry is off: the cluster no longer advertises a telemetry endpoint")
+		} else {
+			logDebugf("No app telemetry endpoints available")
 		}
-	}
-
-	tlsConfig, err := w.endpoints.createTLSConfig(address)
-	if err != nil {
 		w.connInitiated.Store(false)
-		logWarnf("Failed to create TLS config for telemetry reporting: %v", err)
 		return telemetryWebsocketClientConnectionProps{}, false
 	}
 
@@ -218,8 +211,7 @@ func (w *telemetryWebsocketClient) createConnectionAttemptProps(withShouldConnec
 
 	return telemetryWebsocketClientConnectionProps{
 		address:   address,
-		header:    header,
-		tlsConfig: tlsConfig,
+		endpoints: w.endpoints,
 	}, true
 }
 
@@ -241,16 +233,28 @@ func (w *telemetryWebsocketClient) connectionLoop(props telemetryWebsocketClient
 	var retryAttempts uint32 = 0
 
 	for {
-		if w.connectAndServe(ctx, props) {
+		connectRes := w.connectAndServe(ctx, props)
+		if connectRes.connected {
 			retryAttempts = 0 // We created a connection successfully, reset exponential backoff
 		}
 		if ctx.Err() != nil {
+			if connectRes.connected {
+				logInfof("Disconnected from app telemetry endpoint %s after %s: App Telemetry reporter shutting down",
+					maybeRedactSystemData(props.address), connectRes.uptime)
+			}
 			return
 		}
 
 		backoff := backoffCalculator(retryAttempts)
 		retryAttempts++
-		logInfof("App telemetry connection closed. Retrying in %s", backoff)
+		if connectRes.connected {
+			logInfof("Disconnected from app telemetry endpoint %s after %s: %s; reconnecting in %s",
+				maybeRedactSystemData(props.address), connectRes.uptime, telemetryDisconnectReason(connectRes.err), backoff)
+		} else {
+			// Dial errors can contain the address, e.g. a net.OpError.
+			logWarnf("Failed to connect to app telemetry endpoint %s: %s; retrying in %s",
+				maybeRedactSystemData(props.address), maybeRedactSystemData(connectRes.err), backoff)
+		}
 
 		select {
 		case <-ctx.Done():
@@ -260,44 +264,89 @@ func (w *telemetryWebsocketClient) connectionLoop(props telemetryWebsocketClient
 		}
 
 		var ok bool
-		props, ok = w.createConnectionAttemptProps(false)
+		props, ok = w.createConnectionAttemptProps(true)
 		if !ok {
 			return
 		}
 	}
 }
 
-func (w *telemetryWebsocketClient) connectAndServe(ctx context.Context, props telemetryWebsocketClientConnectionProps) bool {
+// telemetryConnectionResult describes how a connection attempt ended.
+type telemetryConnectionResult struct {
+	// connected is true if the connection was established.
+	connected bool
+	// uptime is how long the connection was up, if it was established.
+	uptime time.Duration
+	// err is why the connection attempt failed, or why the connection closed.
+	err error
+}
+
+func (w *telemetryWebsocketClient) connectAndServe(ctx context.Context, props telemetryWebsocketClientConnectionProps) telemetryConnectionResult {
 	conn, err := w.dialConn(ctx, props)
 	if err != nil {
 		if ctx.Err() != nil {
 			logInfof("App telemetry websocket client shutting down, canceled connection attempt")
-			return false
 		}
-		logWarnf("Failed to establish websocket connection for telemetry reporter: %v", err)
-		return false
+		return telemetryConnectionResult{
+			err: err,
+		}
 	}
 
-	logDebugf("Starting app telemetry listener. Address=%s", props.address)
-	pumpErr := w.readWritePump(ctx, conn) // The read-write pump always exits with an error.
-	logDebugf("Error from app telemetry readWritePump: %s.", pumpErr)
+	source := "from cluster config"
+	if w.fixedEndpoints {
+		source = "from the app telemetry endpoint setting"
+	}
+	logInfof("Connected to app telemetry endpoint %s (%s)", maybeRedactSystemData(props.address), source)
+	connectedAt := time.Now()
+
+	serveErr := w.serve(ctx, conn) // Serving always exits with an error.
+	uptime := time.Since(connectedAt).Round(time.Second)
 	closeErr := conn.CloseNow()
 	if closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
 		logInfof("Got error when closing app telemetry websocket connection: %v", closeErr)
-	} else if ctx.Err() != nil {
-		logInfof("Closed app telemetry websocket connection")
 	}
-	return true
+	return telemetryConnectionResult{
+		connected: true,
+		uptime:    uptime,
+		err:       serveErr,
+	}
+}
+
+// telemetryDisconnectReason describes why an app telemetry connection closed, for logging.
+func telemetryDisconnectReason(err error) string {
+	if closeErr, ok := errors.AsType[websocket.CloseError](err); ok {
+		if closeErr.Reason != "" {
+			// The server sets the reason: quote it, so that control characters in it cannot break up the log line.
+			return fmt.Sprintf("closed by server (%s: %q)", closeErr.Code, closeErr.Reason)
+		}
+		return fmt.Sprintf("closed by server (%s)", closeErr.Code)
+	}
+	// Other errors can contain the local and remote addresses, e.g. a net.OpError.
+	return maybeRedactSystemData(err)
 }
 
 func (w *telemetryWebsocketClient) dialConn(ctx context.Context, props telemetryWebsocketClientConnectionProps) (*websocket.Conn, error) {
+	var header http.Header
+	if !w.fixedEndpoints {
+		var err error
+		header, err = props.endpoints.getAuthHeader(props.address)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create auth header: %w", err)
+		}
+	}
+
+	tlsConfig, err := props.endpoints.createTLSConfig(props.address)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create TLS config: %w", err)
+	}
+
 	logDebugf("Connecting to app telemetry endpoint: dialing %s", props.address)
 
 	ctx, cancel := context.WithTimeout(ctx, telemetryWebsocketClientHandshakeTimeout)
 	defer cancel()
 
 	transport := &http.Transport{
-		TLSClientConfig: props.tlsConfig,
+		TLSClientConfig: tlsConfig,
 	}
 	// If the server rejects the upgrade (e.g. 401), the connection is returned to this transport's idle pool. The
 	// transport is not reused, so close any idle connections. A successful upgrade takes the connection out of the
@@ -311,7 +360,7 @@ func (w *telemetryWebsocketClient) dialConn(ctx context.Context, props telemetry
 				return http.ErrUseLastResponse
 			},
 		},
-		HTTPHeader:      props.header,
+		HTTPHeader:      header,
 		CompressionMode: websocket.CompressionDisabled,
 	}
 
@@ -323,14 +372,29 @@ func (w *telemetryWebsocketClient) dialConn(ctx context.Context, props telemetry
 	return conn, nil
 }
 
-func (w *telemetryWebsocketClient) readWritePump(ctx context.Context, conn *websocket.Conn) error {
+// serve runs the read-write pump and pings the server, until either fails. It always returns an error.
+func (w *telemetryWebsocketClient) serve(ctx context.Context, conn *websocket.Conn) error {
 	pingLoopCtx, cancel := context.WithCancel(ctx)
-	pingLoopDone := w.startPingTicker(pingLoopCtx, conn)
-	defer func() {
-		cancel()
-		<-pingLoopDone
+	pingLoopDone := make(chan error, 1)
+	go func() {
+		pingLoopDone <- w.pingLoop(pingLoopCtx, conn)
 	}()
 
+	pumpErr := w.readWritePump(ctx, conn)
+	cancel()
+	pingErr := <-pingLoopDone
+
+	// A failed ping closes the connection, which makes the read or write fail with net.ErrClosed: the ping error is
+	// then the real reason. Otherwise, the pump error is, e.g. the server closed the connection, even if a ping in
+	// flight failed because of it.
+	if pingErr != nil && errors.Is(pumpErr, net.ErrClosed) {
+		return pingErr
+	}
+	return pumpErr
+}
+
+// readWritePump responds to requests from the server until reading or writing fails. It always returns an error.
+func (w *telemetryWebsocketClient) readWritePump(ctx context.Context, conn *websocket.Conn) error {
 	for {
 		_, message, err := conn.Read(ctx)
 		if err != nil {
@@ -361,39 +425,34 @@ func (w *telemetryWebsocketClient) readWritePump(ctx context.Context, conn *webs
 	}
 }
 
-func (w *telemetryWebsocketClient) startPingTicker(ctx context.Context, conn *websocket.Conn) <-chan struct{} {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+// pingLoop pings the server until ctx is done, then returns nil. If a ping fails, it closes the connection and returns
+// the ping error.
+func (w *telemetryWebsocketClient) pingLoop(ctx context.Context, conn *websocket.Conn) error {
+	ticker := time.NewTicker(w.pingInterval)
+	defer ticker.Stop()
 
-		ticker := time.NewTicker(w.pingInterval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				pingCtx, cancel := context.WithTimeout(ctx, w.pingTimeout)
-				err := conn.Ping(pingCtx)
-				cancel()
-				if err != nil {
-					if ctx.Err() != nil {
-						// The pump has exited or the client is closing, the connection is being torn down anyway.
-						return
-					}
-					logDebugf("Error pinging telemetry reporter websocket, closing connection: %v", err)
-					closeErr := conn.CloseNow()
-					if closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
-						logInfof("Got error when closing app telemetry websocket connection: %v", closeErr)
-					}
-					return
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			pingCtx, cancel := context.WithTimeout(ctx, w.pingTimeout)
+			err := conn.Ping(pingCtx)
+			cancel()
+			if err != nil {
+				if ctx.Err() != nil {
+					// The pump has exited or the client is closing, the connection is being torn down anyway.
+					return nil
 				}
+				logDebugf("Error pinging telemetry reporter websocket, closing connection: %v", err)
+				closeErr := conn.CloseNow()
+				if closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+					logInfof("Got error when closing app telemetry websocket connection: %v", closeErr)
+				}
+				return wrapError(err, "ping failed")
 			}
 		}
-	}()
-
-	return done
+	}
 }
 
 func (w *telemetryWebsocketClient) Close() {

@@ -24,9 +24,15 @@ type testLogger struct {
 	suppressWarnings uint32
 	maxCCCPWarnings  uint32
 	cccpWarnings     uint32
+
+	// capture, if set, is called with each line logged, at the level it was logged at.
+	capture atomic.Pointer[func(level LogLevel, line string)]
 }
 
 func (logger *testLogger) Log(level LogLevel, offset int, format string, v ...interface{}) error {
+	if capture := logger.capture.Load(); capture != nil {
+		(*capture)(level, fmt.Sprintf(format, v...))
+	}
 	if level >= 0 && level < LogMaxVerbosity {
 		if atomic.LoadUint32(&logger.suppressWarnings) == 1 && level == LogWarn {
 			level = LogInfo

@@ -2,6 +2,7 @@ package gocbcore
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,11 +32,14 @@ type telemetryClient interface {
 	connectionInitiated() bool
 	Close()
 	updateEndpoints(endpoints telemetryEndpoints)
+	hasFixedEndpoints() bool
 }
 
 type TelemetryReporter struct {
 	client  telemetryClient
 	metrics telemetryStore
+
+	firstConfigSeen atomic.Bool
 }
 
 func (t *TelemetryReporter) started() bool {
@@ -185,6 +189,11 @@ func (tc *telemetryComponent) updateEndpoints(tlsConfig *dynTLSConfig, auth Auth
 }
 
 func (tc *telemetryComponent) OnNewRouteConfig(cfg *routeConfig) {
+	if tc.reporter.client != nil && tc.reporter.client.hasFixedEndpoints() {
+		// The user set the endpoint, so the cluster config is not used.
+		return
+	}
+
 	tc.mutableDataLock.Lock()
 	defer tc.mutableDataLock.Unlock()
 
@@ -199,6 +208,12 @@ func (tc *telemetryComponent) OnNewRouteConfig(cfg *routeConfig) {
 	}
 
 	tc.reporter.updateEndpoints(eps)
+
+	// Log if the first config seen advertises no endpoint. The reporter is shared by all agents, so this logs at most
+	// once.
+	if tc.reporter.firstConfigSeen.CompareAndSwap(false, true) && len(eps.epList) == 0 {
+		logInfof("App telemetry is off: the cluster does not advertise a telemetry endpoint")
+	}
 
 	if len(eps.epList) > 0 {
 		// This calls telemetryClient.connectIfNotStarted which does the connection asynchronously.

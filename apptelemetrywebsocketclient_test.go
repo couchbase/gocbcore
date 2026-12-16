@@ -3,10 +3,12 @@ package gocbcore
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -238,4 +240,191 @@ func (suite *UnitTestSuite) TestTelemetryWebsocketClientEmptyMessageReconnects()
 	case <-time.After(5 * time.Second):
 		suite.T().Fatal("timed out waiting for the client to reconnect and respond")
 	}
+}
+
+type capturedLogLine struct {
+	level LogLevel
+	line  string
+}
+
+type capturedLogs struct {
+	lock  sync.Mutex
+	lines []capturedLogLine
+}
+
+// captureLogs records the lines logged until the end of the test.
+func (suite *UnitTestSuite) captureLogs() *capturedLogs {
+	if globalTestLogger == nil {
+		suite.T().Skip("Test logger is disabled")
+	}
+
+	logs := &capturedLogs{}
+	globalTestLogger.capture.Store(new(func(level LogLevel, line string) {
+		logs.lock.Lock()
+		logs.lines = append(logs.lines, capturedLogLine{level: level, line: line})
+		logs.lock.Unlock()
+	}))
+	suite.T().Cleanup(func() {
+		globalTestLogger.capture.Store(nil)
+	})
+
+	return logs
+}
+
+// waitForLogLine waits for a line logged at level that contains all of substrs, and returns it.
+func (suite *UnitTestSuite) waitForLogLine(logs *capturedLogs, level LogLevel, substrs ...string) string {
+	var found string
+	suite.Require().Eventually(func() bool {
+		logs.lock.Lock()
+		defer logs.lock.Unlock()
+		for _, l := range logs.lines {
+			if l.level != level {
+				continue
+			}
+			matches := true
+			for _, s := range substrs {
+				if !strings.Contains(l.line, s) {
+					matches = false
+					break
+				}
+			}
+			if matches {
+				found = l.line
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 10*time.Millisecond, "no %s line containing %q", logLevelToString(level), substrs)
+
+	return found
+}
+
+func (suite *UnitTestSuite) TestTelemetryWebsocketClientLogsConnectedAndDisconnected() {
+	logs := suite.captureLogs()
+
+	srv, address := suite.newTelemetryTestServer(func(conn *websocket.Conn, r *http.Request) {
+		_ = conn.Close(websocket.StatusGoingAway, "restarting")
+	})
+	defer srv.Close()
+
+	client := newTelemetryWebsocketClient(100*time.Millisecond, time.Hour, time.Second, func() string { return "" })
+	defer suite.closeTelemetryClient(client)
+	client.fixedEndpoints = true
+	client.endpoints = telemetryEndpoints{epList: []routeEndpoint{{Address: address}}}
+	client.connectIfNotStarted()
+
+	suite.waitForLogLine(logs, LogInfo,
+		"Connected to app telemetry endpoint "+address+" (from the app telemetry endpoint setting)")
+	suite.waitForLogLine(logs, LogInfo,
+		"Disconnected from app telemetry endpoint "+address+" after ",
+		": closed by server (StatusGoingAway: \"restarting\"); reconnecting in 100ms")
+}
+
+func (suite *UnitTestSuite) TestTelemetryWebsocketClientLogsDisconnectedOnPingFailure() {
+	logs := suite.captureLogs()
+
+	serverDone := make(chan struct{})
+	srv, address := suite.newTelemetryTestServer(func(conn *websocket.Conn, r *http.Request) {
+		// Never read from the connection, so pings are never answered.
+		<-serverDone
+	})
+	defer srv.Close()
+	defer close(serverDone)
+
+	client := newTelemetryWebsocketClient(100*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond, func() string { return "" })
+	defer suite.closeTelemetryClient(client)
+	client.fixedEndpoints = true
+	client.endpoints = telemetryEndpoints{epList: []routeEndpoint{{Address: address}}}
+	client.connectIfNotStarted()
+
+	suite.waitForLogLine(logs, LogInfo,
+		"Disconnected from app telemetry endpoint "+address+" after ", ": ping failed: ", "; reconnecting in ")
+}
+
+func (suite *UnitTestSuite) TestTelemetryWebsocketClientLogsConnectFailed() {
+	logs := suite.captureLogs()
+
+	// Get an address that nothing is listening on.
+	srv, address := suite.newTelemetryTestServer(func(conn *websocket.Conn, r *http.Request) {})
+	srv.Close()
+
+	globalTestLogger.SuppressWarnings(true)
+	defer globalTestLogger.SuppressWarnings(false)
+
+	client := newTelemetryWebsocketClient(100*time.Millisecond, time.Hour, time.Second, func() string { return "" })
+	defer suite.closeTelemetryClient(client)
+	client.fixedEndpoints = true
+	client.endpoints = telemetryEndpoints{epList: []routeEndpoint{{Address: address}}}
+	client.connectIfNotStarted()
+
+	suite.waitForLogLine(logs, LogWarn, "Failed to connect to app telemetry endpoint "+address+": ", "; retrying in 100ms")
+}
+
+func (suite *UnitTestSuite) TestTelemetryWebsocketClientLogsOffWhenEndpointRemoved() {
+	logs := suite.captureLogs()
+
+	var client *telemetryWebsocketClient
+	srv, address := suite.newTelemetryTestServer(func(conn *websocket.Conn, r *http.Request) {
+		// The cluster stops advertising the endpoint, then the connection closes.
+		client.updateEndpoints(telemetryEndpoints{})
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	})
+	defer srv.Close()
+
+	client = newTelemetryWebsocketClient(100*time.Millisecond, time.Hour, time.Second, func() string { return "" })
+	defer suite.closeTelemetryClient(client)
+	client.endpoints = telemetryEndpoints{
+		epList: []routeEndpoint{{Address: address}},
+		auth:   PasswordAuthProvider{Username: "user", Password: "pass"},
+	}
+	client.connectIfNotStarted()
+
+	suite.waitForLogLine(logs, LogInfo, "App telemetry is off: the cluster no longer advertises a telemetry endpoint")
+	suite.Assert().Eventually(func() bool { return !client.connectionInitiated() }, 5*time.Second, 10*time.Millisecond)
+}
+
+// failingCredsAuthProvider fails to return credentials until fail is set to false.
+type failingCredsAuthProvider struct {
+	PasswordAuthProvider
+	fail *atomic.Bool
+}
+
+func (a failingCredsAuthProvider) Credentials(req AuthCredsRequest) ([]UserPassPair, error) {
+	if a.fail.Load() {
+		return nil, errors.New("credential store unavailable")
+	}
+	return a.PasswordAuthProvider.Credentials(req)
+}
+
+func (suite *UnitTestSuite) TestTelemetryWebsocketClientRetriesWhenAuthHeaderFails() {
+	logs := suite.captureLogs()
+
+	serverDone := make(chan struct{})
+	srv, address := suite.newTelemetryTestServer(func(conn *websocket.Conn, r *http.Request) {
+		<-serverDone
+	})
+	defer srv.Close()
+	defer close(serverDone)
+
+	globalTestLogger.SuppressWarnings(true)
+	defer globalTestLogger.SuppressWarnings(false)
+
+	fail := &atomic.Bool{}
+	fail.Store(true)
+	client := newTelemetryWebsocketClient(100*time.Millisecond, time.Hour, time.Second, func() string { return "" })
+	defer suite.closeTelemetryClient(client)
+	client.endpoints = telemetryEndpoints{
+		epList: []routeEndpoint{{Address: address}},
+		auth: failingCredsAuthProvider{
+			PasswordAuthProvider: PasswordAuthProvider{Username: "user", Password: "pass"},
+			fail:                 fail,
+		},
+	}
+	client.connectIfNotStarted()
+
+	suite.waitForLogLine(logs, LogWarn, "Failed to connect to app telemetry endpoint "+address+
+		": failed to create auth header: credential store unavailable; retrying in 100ms")
+
+	fail.Store(false)
+	suite.waitForLogLine(logs, LogInfo, "Connected to app telemetry endpoint "+address+" (from cluster config)")
 }
