@@ -239,7 +239,7 @@ func (w *telemetryWebsocketClient) connectionLoop(props telemetryWebsocketClient
 		}
 		if ctx.Err() != nil {
 			if connectRes.connected {
-				logInfof("Disconnected from app telemetry endpoint %s after %s: SDK shutting down",
+				logInfof("Disconnected from app telemetry endpoint %s after %s: App Telemetry reporter shutting down",
 					maybeRedactSystemData(props.address), connectRes.uptime)
 			}
 			return
