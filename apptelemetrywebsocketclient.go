@@ -86,7 +86,21 @@ func (e *telemetryEndpoints) createTLSConfig(address string) (*tls.Config, error
 }
 
 func (e *telemetryEndpoints) getAuthHeader(address string) (http.Header, error) {
-	creds, err := e.auth.Credentials(AuthCredsRequest{Service: MgmtService, Endpoint: address})
+	credsReq := AuthCredsRequest{Service: MgmtService, Endpoint: address}
+
+	if a, ok := e.auth.(AuthProviderJWT); ok {
+		token, err := a.JWT(credsReq)
+		if err != nil {
+			return nil, err
+		}
+		if len(token) > 0 {
+			return http.Header{
+				"Authorization": []string{"Bearer " + token},
+			}, nil
+		}
+	}
+
+	creds, err := e.auth.Credentials(credsReq)
 	if err != nil {
 		return nil, err
 	}
