@@ -176,9 +176,9 @@ func (w *telemetryWebsocketClient) connectIfNotStarted() {
 }
 
 type telemetryWebsocketClientConnectionProps struct {
-	address   string
-	header    http.Header
-	tlsConfig *tls.Config
+	address string
+	// endpoints is the endpoint set address was picked from. The auth header and TLS config are made from it.
+	endpoints telemetryEndpoints
 }
 
 // createConnectionAttemptProps picks the endpoint for a connection attempt. isRetry is true if it is called by the
@@ -207,30 +207,11 @@ func (w *telemetryWebsocketClient) createConnectionAttemptProps(isRetry bool) (t
 		return telemetryWebsocketClientConnectionProps{}, false
 	}
 
-	var header http.Header
-	var err error
-	if !w.fixedEndpoints {
-		header, err = w.endpoints.getAuthHeader(address)
-		if err != nil {
-			w.connInitiated.Store(false)
-			logWarnf("Failed to create auth header for telemetry reporting: %v", err)
-			return telemetryWebsocketClientConnectionProps{}, false
-		}
-	}
-
-	tlsConfig, err := w.endpoints.createTLSConfig(address)
-	if err != nil {
-		w.connInitiated.Store(false)
-		logWarnf("Failed to create TLS config for telemetry reporting: %v", err)
-		return telemetryWebsocketClientConnectionProps{}, false
-	}
-
 	w.lastEndpointAddress = address
 
 	return telemetryWebsocketClientConnectionProps{
 		address:   address,
-		header:    header,
-		tlsConfig: tlsConfig,
+		endpoints: w.endpoints,
 	}, true
 }
 
@@ -345,13 +326,27 @@ func telemetryDisconnectReason(err error) string {
 }
 
 func (w *telemetryWebsocketClient) dialConn(ctx context.Context, props telemetryWebsocketClientConnectionProps) (*websocket.Conn, error) {
+	var header http.Header
+	if !w.fixedEndpoints {
+		var err error
+		header, err = props.endpoints.getAuthHeader(props.address)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create auth header: %w", err)
+		}
+	}
+
+	tlsConfig, err := props.endpoints.createTLSConfig(props.address)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create TLS config: %w", err)
+	}
+
 	logDebugf("Connecting to app telemetry endpoint: dialing %s", props.address)
 
 	ctx, cancel := context.WithTimeout(ctx, telemetryWebsocketClientHandshakeTimeout)
 	defer cancel()
 
 	transport := &http.Transport{
-		TLSClientConfig: props.tlsConfig,
+		TLSClientConfig: tlsConfig,
 	}
 	// If the server rejects the upgrade (e.g. 401), the connection is returned to this transport's idle pool. The
 	// transport is not reused, so close any idle connections. A successful upgrade takes the connection out of the
@@ -365,7 +360,7 @@ func (w *telemetryWebsocketClient) dialConn(ctx context.Context, props telemetry
 				return http.ErrUseLastResponse
 			},
 		},
-		HTTPHeader:      props.header,
+		HTTPHeader:      header,
 		CompressionMode: websocket.CompressionDisabled,
 	}
 

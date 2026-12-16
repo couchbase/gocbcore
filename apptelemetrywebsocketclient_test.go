@@ -3,6 +3,7 @@ package gocbcore
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -380,4 +381,50 @@ func (suite *UnitTestSuite) TestTelemetryWebsocketClientLogsOffWhenEndpointRemov
 
 	suite.waitForLogLine(logs, LogInfo, "App telemetry is off: the cluster no longer advertises a telemetry endpoint")
 	suite.Assert().Eventually(func() bool { return !client.connectionInitiated() }, 5*time.Second, 10*time.Millisecond)
+}
+
+// failingCredsAuthProvider fails to return credentials until fail is set to false.
+type failingCredsAuthProvider struct {
+	PasswordAuthProvider
+	fail *atomic.Bool
+}
+
+func (a failingCredsAuthProvider) Credentials(req AuthCredsRequest) ([]UserPassPair, error) {
+	if a.fail.Load() {
+		return nil, errors.New("credential store unavailable")
+	}
+	return a.PasswordAuthProvider.Credentials(req)
+}
+
+func (suite *UnitTestSuite) TestTelemetryWebsocketClientRetriesWhenAuthHeaderFails() {
+	logs := suite.captureLogs()
+
+	serverDone := make(chan struct{})
+	srv, address := suite.newTelemetryTestServer(func(conn *websocket.Conn, r *http.Request) {
+		<-serverDone
+	})
+	defer srv.Close()
+	defer close(serverDone)
+
+	globalTestLogger.SuppressWarnings(true)
+	defer globalTestLogger.SuppressWarnings(false)
+
+	fail := &atomic.Bool{}
+	fail.Store(true)
+	client := newTelemetryWebsocketClient(100*time.Millisecond, time.Hour, time.Second, func() string { return "" })
+	defer suite.closeTelemetryClient(client)
+	client.endpoints = telemetryEndpoints{
+		epList: []routeEndpoint{{Address: address}},
+		auth: failingCredsAuthProvider{
+			PasswordAuthProvider: PasswordAuthProvider{Username: "user", Password: "pass"},
+			fail:                 fail,
+		},
+	}
+	client.connectIfNotStarted()
+
+	suite.waitForLogLine(logs, LogWarn, "Failed to connect to app telemetry endpoint "+address+
+		": failed to create auth header: credential store unavailable; retrying in 100ms")
+
+	fail.Store(false)
+	suite.waitForLogLine(logs, LogInfo, "Connected to app telemetry endpoint "+address+" (from cluster config)")
 }
