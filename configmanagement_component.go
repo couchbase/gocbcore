@@ -421,7 +421,7 @@ func (cm *configManagementComponent) seedNodeInRouteConfig(routeCfg *routeConfig
 			}
 		}
 		for _, endpoint := range mgmtEpList {
-			if endpoint == srcServer {
+			if endpoint.Address == srcServer.Address {
 				return true
 			}
 		}

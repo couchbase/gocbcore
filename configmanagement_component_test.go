@@ -582,3 +582,62 @@ func (suite *UnitTestSuite) TestNetworkSelectionMessage() {
 		})
 	}
 }
+
+func (suite *UnitTestSuite) TestAlternateAddressesAutoMgmtSeed() {
+	type tCase struct {
+		name            string
+		seed            string
+		useSSL          bool
+		expectedNetwork string
+		expectedReason  string
+	}
+	testCases := []tCase{
+		{
+			name:            "matched default",
+			seed:            "http://172.17.0.4:8091",
+			expectedNetwork: "default",
+			expectedReason:  "a seed node matched one of them",
+		},
+		{
+			name:            "matched default with TLS",
+			seed:            "https://172.17.0.4:18091",
+			useSSL:          true,
+			expectedNetwork: "default",
+			expectedReason:  "a seed node matched one of them",
+		},
+		{
+			name:            "matched external",
+			seed:            "http://192.168.132.234:32814",
+			expectedNetwork: "external",
+			expectedReason:  "a seed node matched one of them",
+		},
+		{
+			name:            "matched external with TLS",
+			seed:            "https://192.168.132.234:32797",
+			useSSL:          true,
+			expectedNetwork: "external",
+			expectedReason:  "a seed node matched one of them",
+		},
+		{
+			name:            "matched nothing",
+			seed:            "http://10.0.0.1:8091",
+			expectedNetwork: "external",
+			expectedReason:  `no seed node matched the default addresses, so using the "external" addresses`,
+		},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			cfgBk := suite.loadConfigFromFile("testdata/bucket_config_with_external_addresses.json")
+			cfgManager := newConfigManager(configManagerProperties{
+				NetworkType:  "auto",
+				SrcHTTPAddrs: []routeEndpoint{{Address: tc.seed, IsSeedNode: true}},
+				UseTLS:       tc.useSSL,
+			})
+
+			_, reason := cfgManager.buildFirstRouteConfig(cfgBk, tc.useSSL)
+			suite.Assert().Equal(tc.expectedNetwork, cfgManager.networkType)
+			suite.Assert().Equal(tc.expectedReason, reason)
+		})
+	}
+}
