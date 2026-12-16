@@ -505,6 +505,7 @@ func (suite *UnitTestSuite) TestNetworkSelectionMessage() {
 		name            string
 		networkType     string
 		seed            string
+		modifyConfig    func(cfg *cfgBucket)
 		expectedMsg     string
 		expectedMissing bool
 	}
@@ -517,11 +518,33 @@ func (suite *UnitTestSuite) TestNetworkSelectionMessage() {
 				`a seed node matched one of them.  Available: "default", "external"`,
 		},
 		{
-			name:        "auto fell back to external",
+			name:        "auto matched external",
 			networkType: "",
 			seed:        "192.168.132.234:32799",
 			expectedMsg: `Using the cluster's "external" addresses to connect for bucket default (network=auto): ` +
+				`a seed node matched one of them.  Available: "default", "external"`,
+		},
+		{
+			name:        "auto fell back to external",
+			networkType: "",
+			seed:        "10.0.0.1:11210",
+			expectedMsg: `Using the cluster's "external" addresses to connect for bucket default (network=auto): ` +
 				`no seed node matched the default addresses, so using the "external" addresses.  ` +
+				`Available: "default", "external"`,
+		},
+		{
+			// The seed matches an external KV address, but the external config is not usable without management ports.
+			name:        "auto fell back to default",
+			networkType: "auto",
+			seed:        "192.168.132.234:32799",
+			modifyConfig: func(cfg *cfgBucket) {
+				for _, node := range cfg.NodesExt {
+					node.AltAddresses["external"].Ports.Mgmt = 0
+					node.AltAddresses["external"].Ports.MgmtSsl = 0
+				}
+			},
+			expectedMsg: `Using the cluster's "default" addresses to connect for bucket default (network=auto): ` +
+				`no seed node matched the default addresses, and there are no usable external addresses.  ` +
 				`Available: "default", "external"`,
 		},
 		{
@@ -544,6 +567,9 @@ func (suite *UnitTestSuite) TestNetworkSelectionMessage() {
 	for _, tc := range testCases {
 		suite.Run(tc.name, func() {
 			cfgBk := suite.loadConfigFromFile("testdata/bucket_config_with_external_addresses.json")
+			if tc.modifyConfig != nil {
+				tc.modifyConfig(cfgBk)
+			}
 			cfgManager := newConfigManager(configManagerProperties{
 				NetworkType:  tc.networkType,
 				SrcMemdAddrs: []routeEndpoint{{Address: tc.seed}},

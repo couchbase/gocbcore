@@ -379,48 +379,55 @@ func (cm *configManagementComponent) buildFirstRouteConfig(config *cfgBucket, us
 		return config.BuildRouteConfig(useSSL, cm.networkType, true, cm.localLoopbackAddr), "set by the user"
 	}
 
+	// First we check if any of the source servers are in the default config
 	defaultRouteConfig := config.BuildRouteConfig(useSSL, "default", true, cm.localLoopbackAddr)
-
-	var kvServerList []routeEndpoint
-	var mgmtEpList []routeEndpoint
-	if useSSL {
-		kvServerList = defaultRouteConfig.kvServerList.SSLEndpoints
-		mgmtEpList = defaultRouteConfig.mgmtEpList.SSLEndpoints
-	} else {
-		kvServerList = defaultRouteConfig.kvServerList.NonSSLEndpoints
-		mgmtEpList = defaultRouteConfig.mgmtEpList.NonSSLEndpoints
-	}
-
-	// Iterate over all the source servers and check if any addresses match as default or external network types
-	for _, srcServer := range cm.srcServers {
-		// First we check if the source server is from the defaults list
-		srcInDefaultConfig := false
-		for _, endpoint := range kvServerList {
-			if trimSchemePrefix(endpoint.Address) == srcServer.Address {
-				srcInDefaultConfig = true
-			}
-		}
-		for _, endpoint := range mgmtEpList {
-			if endpoint == srcServer {
-				srcInDefaultConfig = true
-			}
-		}
-		if srcInDefaultConfig {
-			cm.networkType = "default"
-			return defaultRouteConfig, "a seed node matched one of them"
-		}
+	if cm.seedNodeInRouteConfig(defaultRouteConfig, useSSL) {
+		cm.networkType = "default"
+		return defaultRouteConfig, "a seed node matched one of them"
 	}
 
 	// Next lets see if we have an external config, if so, default to that
 	externalRouteCfg := config.BuildRouteConfig(useSSL, "external", true, cm.localLoopbackAddr)
 	if externalRouteCfg.IsValid() {
 		cm.networkType = "external"
+		// The external config is selected whether a seed node matched it or not, this only affects the reason.
+		if cm.seedNodeInRouteConfig(externalRouteCfg, useSSL) {
+			return externalRouteCfg, "a seed node matched one of them"
+		}
 		return externalRouteCfg, `no seed node matched the default addresses, so using the "external" addresses`
 	}
 
 	// If all else fails, default to the implicit default config
 	cm.networkType = "default"
-	return defaultRouteConfig, "no seed node matched any address, so using the default"
+	return defaultRouteConfig, "no seed node matched the default addresses, and there are no usable external addresses"
+}
+
+// seedNodeInRouteConfig returns true if any of the source servers matches a KV or management endpoint in routeCfg.
+func (cm *configManagementComponent) seedNodeInRouteConfig(routeCfg *routeConfig, useSSL bool) bool {
+	var kvServerList []routeEndpoint
+	var mgmtEpList []routeEndpoint
+	if useSSL {
+		kvServerList = routeCfg.kvServerList.SSLEndpoints
+		mgmtEpList = routeCfg.mgmtEpList.SSLEndpoints
+	} else {
+		kvServerList = routeCfg.kvServerList.NonSSLEndpoints
+		mgmtEpList = routeCfg.mgmtEpList.NonSSLEndpoints
+	}
+
+	for _, srcServer := range cm.srcServers {
+		for _, endpoint := range kvServerList {
+			if trimSchemePrefix(endpoint.Address) == srcServer.Address {
+				return true
+			}
+		}
+		for _, endpoint := range mgmtEpList {
+			if endpoint == srcServer {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // networkSelectionMessage describes the network selected for the first config. setting is the user's network setting,
