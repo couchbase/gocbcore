@@ -63,12 +63,15 @@ type cfgNodeExt struct {
 	AppTelemetryPath string                       `json:"appTelemetryPath"`
 }
 
-// VBucketServerMap is the a mapping of vbuckets to nodes.
+// VBucketServerMap is the mapping of vbuckets to nodes.
 type cfgVBucketServerMap struct {
 	HashAlgorithm string   `json:"hashAlgorithm"`
 	NumReplicas   int      `json:"numReplicas"`
 	ServerList    []string `json:"serverList"`
 	VBucketMap    [][]int  `json:"vBucketMap"`
+
+	// VBucketMapForward is only checked for presence, for logging, so it is not decoded.
+	VBucketMapForward json.RawMessage `json:"vBucketMapForward,omitempty"`
 }
 
 // Bucket is the primary entry point for most data operations.
@@ -79,6 +82,7 @@ type cfgBucket struct {
 	Capabilities        []string `json:"bucketCapabilities"`
 	CapabilitiesVersion string   `json:"bucketCapabilitiesVer"`
 	Name                string   `json:"name"`
+	BucketType          string   `json:"bucketType,omitempty"`
 	NodeLocator         string   `json:"nodeLocator"`
 	URI                 string   `json:"uri"`
 	StreamingURI        string   `json:"streamingUri"`
@@ -98,6 +102,14 @@ type cfgBucket struct {
 	ClusterName            string              `json:"clusterName,omitempty"`
 	Prod                   string              `json:"prod,omitempty"`
 	CollectionsManifestUID string              `json:"collectionsManifestUid,omitempty"`
+
+	// raw is the config as received from the server, for logging.
+	raw string
+}
+
+// revisionString formats the config's revision as epoch.rev.
+func (cfg *cfgBucket) revisionString() string {
+	return fmt.Sprintf("%d.%d", cfg.RevEpoch, cfg.Rev)
 }
 
 type localLoopbackAddress struct {
@@ -575,14 +587,17 @@ func hostFromHostPort(hostport string) (string, error) {
 }
 
 func parseConfig(config []byte, srcHost string) (*cfgBucket, error) {
-	configStr := strings.ReplaceAll(string(config), "$HOST", srcHost)
+	raw := string(config)
+	configStr := strings.ReplaceAll(raw, "$HOST", srcHost)
 
 	bk := new(cfgBucket)
 	err := json.Unmarshal([]byte(configStr), bk)
 	if err != nil {
+		logWarnf("%s", unparsableConfigMessage(raw, srcHost, err))
 		return nil, err
 	}
 
 	bk.SourceHostname = srcHost
+	bk.raw = raw
 	return bk, nil
 }
