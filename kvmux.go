@@ -250,7 +250,12 @@ func (mux *kvMux) CollectionsEnabled() bool {
 }
 
 func (mux *kvMux) IsSecure() bool {
-	return mux.getState().tlsConfig != nil
+	clientMux := mux.getState()
+	if clientMux == nil {
+		return false
+	}
+
+	return clientMux.tlsConfig != nil
 }
 
 // SupportsCollections returns whether or not collections are enabled AND supported by the server.

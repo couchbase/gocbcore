@@ -425,6 +425,7 @@ func (agent *DCPAgent) Close() error {
 	agent.cfgManager.Close()
 
 	agent.http.Close()
+	close(agent.shutdownSig)
 
 	logInfof("DCP agent close complete")
 

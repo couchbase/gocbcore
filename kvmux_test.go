@@ -104,3 +104,10 @@ func (suite *UnitTestSuite) TestKvMux_GetByConnIDNilClient() {
 	suite.Assert().ErrorIs(err, errConnectionIDInvalid)
 	suite.Assert().Nil(cli)
 }
+
+func (suite *UnitTestSuite) TestKvMux_IsSecureNoState() {
+	// The state is nil once the mux has been closed.
+	mux := kvMux{}
+
+	suite.Assert().False(mux.IsSecure())
+}

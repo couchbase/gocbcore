@@ -3524,3 +3524,71 @@ func dumpManifest(agent *Agent, t *testing.T) {
 	}
 	<-waitCh
 }
+
+// Ensures that IsSecure does not panic once an agent has been closed and that Close signals the agent as stopped, so
+// that an SRV refresh still in progress can stop. Validates fix for GOCBC-1879.
+func (suite *UnitTestSuite) TestAgentIsSecureAndStoppedAfterClose() {
+	// There is no server, so connections to it fail.
+	globalTestLogger.SuppressWarnings(true)
+	defer globalTestLogger.SuppressWarnings(false)
+
+	type closedAgent interface {
+		IsSecure() bool
+		Close() error
+		stopped() <-chan struct{}
+	}
+
+	agentTypes := map[string]func() closedAgent{
+		"Agent": func() closedAgent {
+			agent, err := CreateAgent(&AgentConfig{
+				SeedConfig: SeedConfig{
+					MemdAddrs: []string{"127.0.0.1:1"},
+					HTTPAddrs: []string{"127.0.0.1:2"},
+				},
+				SecurityConfig: SecurityConfig{
+					Auth: PasswordAuthProvider{"username", "password"},
+				},
+			})
+			suite.Require().NoError(err)
+
+			return agent
+		},
+		"DCPAgent": func() closedAgent {
+			agent, err := CreateDcpAgent(&DCPAgentConfig{
+				BucketName: "default",
+				SeedConfig: SeedConfig{
+					MemdAddrs: []string{"127.0.0.1:1"},
+					HTTPAddrs: []string{"127.0.0.1:2"},
+				},
+				SecurityConfig: SecurityConfig{
+					Auth: PasswordAuthProvider{"username", "password"},
+				},
+			}, "test-stream", 0)
+			suite.Require().NoError(err)
+
+			return agent
+		},
+	}
+
+	for agentName, createAgent := range agentTypes {
+		suite.Run(agentName, func() {
+			agent := createAgent()
+
+			select {
+			case <-agent.stopped():
+				suite.Fail("agent signalled stopped before Close")
+			default:
+			}
+
+			suite.Require().NoError(agent.Close())
+
+			suite.Assert().False(agent.IsSecure())
+
+			select {
+			case <-agent.stopped():
+			default:
+				suite.Fail("agent did not signal stopped after Close")
+			}
+		})
+	}
+}
