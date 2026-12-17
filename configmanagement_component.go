@@ -21,7 +21,10 @@ type configManagementComponent struct {
 	localLoopbackAddr *localLoopbackAddress
 
 	currentConfig *routeConfig
-	configLock    sync.Mutex
+	// lastReceivedConfig is the latest config received, for logging. It can be newer than currentConfig, as a config
+	// is recorded here before it is checked and applied.
+	lastReceivedConfig *cfgBucket
+	configLock         sync.Mutex
 
 	cfgChangeWatchers []routeConfigWatcher
 	watchersLock      sync.Mutex
@@ -29,11 +32,6 @@ type configManagementComponent struct {
 	srcServers []routeEndpoint
 
 	seenConfig bool
-
-	// lastReceivedConfig is the latest config received, for logging. It can be newer than currentConfig, as a config
-	// is recorded here before it is checked and applied.
-	lastReceivedConfig     *cfgBucket
-	lastReceivedConfigLock sync.Mutex
 
 	configFetcher      *cccpConfigFetcher
 	configFetchSig     chan struct{}
@@ -105,12 +103,11 @@ func (cm *configManagementComponent) OnNewConfig(cfg *cfgBucket) {
 }
 
 func (cm *configManagementComponent) onNewConfig(cfg *cfgBucket) bool {
+	var routeCfg *routeConfig
+	cm.configLock.Lock()
 	// Log the received config before acting on it, so that the logs show what the server sent even if it is then
 	// mishandled.
 	cm.logReceivedConfig(cfg)
-
-	var routeCfg *routeConfig
-	cm.configLock.Lock()
 	if cm.seenConfig {
 		routeCfg = cfg.BuildRouteConfig(cm.useSSL, cm.networkType, false, cm.localLoopbackAddr)
 	} else {
@@ -164,14 +161,13 @@ func (cm *configManagementComponent) onNewConfig(cfg *cfgBucket) bool {
 	return true
 }
 
+// logReceivedConfig must be called with configLock held.
 func (cm *configManagementComponent) logReceivedConfig(cfg *cfgBucket) {
-	cm.lastReceivedConfigLock.Lock()
 	last := cm.lastReceivedConfig
 	isNewer := last == nil || revIsNewer(cfg.Rev, cfg.RevEpoch, last.Rev, last.RevEpoch)
 	if isNewer {
 		cm.lastReceivedConfig = cfg
 	}
-	cm.lastReceivedConfigLock.Unlock()
 
 	// A config with the same revision, which every node sends, is not logged.
 	if !isNewer && cfg.Rev == last.Rev && cfg.RevEpoch == last.RevEpoch {
@@ -341,16 +337,14 @@ func (cm *configManagementComponent) Watchers() []routeConfigWatcher {
 
 func (cm *configManagementComponent) ResetConfig() {
 	cm.configLock.Lock()
+	defer cm.configLock.Unlock()
+
 	cm.currentConfig = &routeConfig{
 		revID: -1,
 	}
-	cm.configLock.Unlock()
-
 	// Forget the latest config received, so that the next one is logged as the first: it may come from a different
 	// cluster, with lower revisions.
-	cm.lastReceivedConfigLock.Lock()
 	cm.lastReceivedConfig = nil
-	cm.lastReceivedConfigLock.Unlock()
 }
 
 func (cm *configManagementComponent) AddConfigWatcher(watcher routeConfigWatcher) {
