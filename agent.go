@@ -751,6 +751,7 @@ type srvAgent interface {
 	resetConfig()
 	IsSecure() bool
 	stopped() <-chan struct{}
+	isClosing() bool
 }
 
 func (agent *Agent) srv() *srvDetails {
@@ -784,6 +785,11 @@ func (agent *Agent) maybeRefreshSRVRecord() {
 
 func (agent *Agent) stopped() <-chan struct{} {
 	return agent.shutdownSig
+}
+
+// isClosing returns whether Close has been called. Unlike stopped, it is set as soon as Close starts.
+func (agent *Agent) isClosing() bool {
+	return agent.isShutdown.Load()
 }
 
 func maybeRefreshSRVRecord(agent srvAgent) {
@@ -822,6 +828,12 @@ func attemptSRVRefresh(agent srvAgent, srvDetails *srvDetails) {
 			return
 		case <-time.After(10 * time.Second):
 		}
+	}
+
+	// The agent may have been closed while the lookup ran, in which case there is nothing to refresh.
+	if agent.isClosing() {
+		logInfof("Agent closed during SRV record lookup, not refreshing system")
+		return
 	}
 
 	// If any of the addresses in the SRV record match an address that we already know then we can say that the

@@ -331,6 +331,11 @@ func (agent *ColumnarAgent) stopped() <-chan struct{} {
 	return agent.shutdownSig
 }
 
+// isClosing returns whether Close has been called. Unlike stopped, it is set as soon as Close starts.
+func (agent *ColumnarAgent) isClosing() bool {
+	return agent.isShutdown.Load()
+}
+
 func (agent *ColumnarAgent) resetConfig() {
 	// Reset the config manager to accept the next config that the poller fetches.
 	// This is safe to do here, we're blocking the poller from fetching a config and if we're here then

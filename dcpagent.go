@@ -611,3 +611,8 @@ func (agent *DCPAgent) maybeRefreshSRVRecord() {
 func (agent *DCPAgent) stopped() <-chan struct{} {
 	return agent.shutdownSig
 }
+
+// isClosing returns whether Close has been called. Unlike stopped, it is set as soon as Close starts.
+func (agent *DCPAgent) isClosing() bool {
+	return agent.isShutdown.Load()
+}
