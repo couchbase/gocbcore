@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -240,63 +239,6 @@ func (suite *UnitTestSuite) TestTelemetryWebsocketClientEmptyMessageReconnects()
 	case <-time.After(5 * time.Second):
 		suite.T().Fatal("timed out waiting for the client to reconnect and respond")
 	}
-}
-
-type capturedLogLine struct {
-	level LogLevel
-	line  string
-}
-
-type capturedLogs struct {
-	lock  sync.Mutex
-	lines []capturedLogLine
-}
-
-// captureLogs records the lines logged until the end of the test.
-func (suite *UnitTestSuite) captureLogs() *capturedLogs {
-	if globalTestLogger == nil {
-		suite.T().Skip("Test logger is disabled")
-	}
-
-	logs := &capturedLogs{}
-	globalTestLogger.capture.Store(new(func(level LogLevel, line string) {
-		logs.lock.Lock()
-		logs.lines = append(logs.lines, capturedLogLine{level: level, line: line})
-		logs.lock.Unlock()
-	}))
-	suite.T().Cleanup(func() {
-		globalTestLogger.capture.Store(nil)
-	})
-
-	return logs
-}
-
-// waitForLogLine waits for a line logged at level that contains all of substrs, and returns it.
-func (suite *UnitTestSuite) waitForLogLine(logs *capturedLogs, level LogLevel, substrs ...string) string {
-	var found string
-	suite.Require().Eventually(func() bool {
-		logs.lock.Lock()
-		defer logs.lock.Unlock()
-		for _, l := range logs.lines {
-			if l.level != level {
-				continue
-			}
-			matches := true
-			for _, s := range substrs {
-				if !strings.Contains(l.line, s) {
-					matches = false
-					break
-				}
-			}
-			if matches {
-				found = l.line
-				return true
-			}
-		}
-		return false
-	}, 5*time.Second, 10*time.Millisecond, "no %s line containing %q", logLevelToString(level), substrs)
-
-	return found
 }
 
 func (suite *UnitTestSuite) TestTelemetryWebsocketClientLogsConnectedAndDisconnected() {

@@ -17,26 +17,9 @@ type configChangeLogger struct {
 }
 
 // ConfigReceived logs a config that was received, if it is worth logging, and records it as the latest config received
-// if it is newer. No lock is held while logging, so that a slow logger does not hold up config handling.
+// if it is newer. It is not logged when it has the same revision as the latest config received, or is newer but has no
+// meaningful change.
 func (l *configChangeLogger) ConfigReceived(cfg *cfgBucket) {
-	if level, msg, ok := l.message(cfg); ok {
-		logExf(level, 0, "%s", msg)
-	}
-}
-
-// Reset forgets the configs received, so that the next one for each cluster or bucket is logged as the first. The next
-// config may come from a different cluster, with lower revisions.
-func (l *configChangeLogger) Reset() {
-	l.lock.Lock()
-	l.last = nil
-	l.lock.Unlock()
-}
-
-// message decides how to log a config that was received, and records it as the latest config received if it is newer.
-// ok is false if the config should not be logged: when it has the same revision as the latest config received, or is
-// newer but has no meaningful change. Those changes are not logged even at DEBUG, as the raw config is already logged
-// there when it is received.
-func (l *configChangeLogger) message(cfg *cfgBucket) (level LogLevel, msg string, ok bool) {
 	l.lock.Lock()
 	last := l.last[cfg.Name]
 	isNewer := last == nil || revIsNewer(cfg.Rev, cfg.RevEpoch, last.Rev, last.RevEpoch)
@@ -50,7 +33,7 @@ func (l *configChangeLogger) message(cfg *cfgBucket) (level LogLevel, msg string
 
 	// A config with the same revision, which every node sends, is not logged.
 	if !isNewer && cfg.Rev == last.Rev && cfg.RevEpoch == last.RevEpoch {
-		return 0, "", false
+		return
 	}
 
 	label := "cluster-level config"
@@ -60,15 +43,16 @@ func (l *configChangeLogger) message(cfg *cfgBucket) (level LogLevel, msg string
 	source := maybeRedactSystemData(cfg.SourceHostname)
 
 	if !isNewer {
-		return LogDebug, fmt.Sprintf("Ignored %s from %s: revision %s is older than current %s",
-			label, source, cfg.revisionString(), last.revisionString()), true
+		logDebugf("Ignored %s from %s: revision %s is older than current %s",
+			label, source, cfg.revisionString(), last.revisionString())
+		return
 	}
 
 	var categories configChangeCategories
 	if last != nil {
 		categories = configChanges(last, cfg)
 		if !categories.Meaningful() {
-			return 0, "", false
+			return
 		}
 	}
 
@@ -77,11 +61,19 @@ func (l *configChangeLogger) message(cfg *cfgBucket) (level LogLevel, msg string
 		raw = redactSystemData(raw)
 	}
 	if last == nil {
-		return LogInfo, fmt.Sprintf("Saw %s for the first time, at revision %s, from %s: %s",
-			label, cfg.revisionString(), source, raw), true
+		logInfof("Saw %s for the first time, at revision %s, from %s: %s", label, cfg.revisionString(), source, raw)
+		return
 	}
-	return LogInfo, fmt.Sprintf("Change to %s (revision %s -> %s) [%s] from %s: %s",
-		label, last.revisionString(), cfg.revisionString(), categories, source, raw), true
+	logInfof("Change to %s (revision %s -> %s) [%s] from %s: %s",
+		label, last.revisionString(), cfg.revisionString(), categories, source, raw)
+}
+
+// Reset forgets the configs received, so that the next one for each cluster or bucket is logged as the first. The next
+// config may come from a different cluster, with lower revisions.
+func (l *configChangeLogger) Reset() {
+	l.lock.Lock()
+	l.last = nil
+	l.lock.Unlock()
 }
 
 type configChangeCategory struct {

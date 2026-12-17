@@ -129,54 +129,50 @@ func (suite *UnitTestSuite) TestConfigChangeLogger() {
 		return cfg
 	}
 	var l configChangeLogger
+	// receive passes cfg to the logger, and returns the lines logged while it handled it.
+	receive := func(cfg *cfgBucket) *capturedLogs {
+		logs := suite.captureLogs()
+		l.ConfigReceived(cfg)
+		return logs
+	}
 
-	level, msg, ok := l.message(cfgWithRev("travel-sample", 1, 10))
-	suite.Require().True(ok)
-	suite.Assert().Equal(LogInfo, level)
-	suite.Assert().Equal("Saw config for bucket [travel-sample] for the first time, at revision 1.10, from localhost: {...}", msg)
+	suite.waitForLogLine(receive(cfgWithRev("travel-sample", 1, 10)), LogInfo,
+		"Saw config for bucket [travel-sample] for the first time, at revision 1.10, from localhost: {...}")
 
-	_, _, ok = l.message(cfgWithRev("travel-sample", 1, 10))
-	suite.Assert().False(ok, "the same revision is not logged")
+	// The same revision is not logged.
+	suite.assertNoLogLine(receive(cfgWithRev("travel-sample", 1, 10)), "travel-sample")
 
-	level, msg, ok = l.message(cfgWithRev("travel-sample", 1, 9))
-	suite.Require().True(ok)
-	suite.Assert().Equal(LogDebug, level)
-	suite.Assert().Equal("Ignored config for bucket [travel-sample] from localhost: revision 1.9 is older than current 1.10", msg)
+	suite.waitForLogLine(receive(cfgWithRev("travel-sample", 1, 9)), LogDebug,
+		"Ignored config for bucket [travel-sample] from localhost: revision 1.9 is older than current 1.10")
 
-	_, _, ok = l.message(cfgWithRev("travel-sample", 1, 11))
-	suite.Assert().False(ok, "a newer revision with no change is not logged")
+	// A newer revision with no change is not logged.
+	suite.assertNoLogLine(receive(cfgWithRev("travel-sample", 1, 11)), "travel-sample")
 
+	// A newer revision that only changes fields outside the categories is not logged.
 	untrackedChanges := cfgWithRev("travel-sample", 1, 12)
 	untrackedChanges.NodesExt[0].AppTelemetryPath = "/_appTelemetry"
 	untrackedChanges.CapabilitiesVersion = "changed"
-	_, _, ok = l.message(untrackedChanges)
-	suite.Assert().False(ok, "a newer revision that only changes fields outside the categories is not logged")
+	suite.assertNoLogLine(receive(untrackedChanges), "travel-sample")
 
+	// A change that is not meaningful is not logged.
 	partitionsMoved := cfgWithRev("travel-sample", 1, 13)
 	partitionsMoved.VBucketServerMap.VBucketMap[0] = []int{2, 1}
-	_, _, ok = l.message(partitionsMoved)
-	suite.Assert().False(ok, "a change that is not meaningful is not logged")
+	suite.assertNoLogLine(receive(partitionsMoved), "travel-sample")
 
 	// The partition map is kept as it was at 1.13, so that only the fast-forward map changes.
 	rebalanceStarted := cfgWithRev("travel-sample", 2, 1)
 	rebalanceStarted.VBucketServerMap.VBucketMap[0] = []int{2, 1}
 	rebalanceStarted.VBucketServerMap.VBucketMapForward = []byte("[[0]]")
-	level, msg, ok = l.message(rebalanceStarted)
-	suite.Require().True(ok)
-	suite.Assert().Equal(LogInfo, level)
-	suite.Assert().Equal("Change to config for bucket [travel-sample] (revision 1.13 -> 2.1) [FAST_FORWARD_MAP] from localhost: {...}", msg)
+	suite.waitForLogLine(receive(rebalanceStarted), LogInfo,
+		"Change to config for bucket [travel-sample] (revision 1.13 -> 2.1) [FAST_FORWARD_MAP] from localhost: {...}")
 
 	forwardMapRemoved := cfgWithRev("travel-sample", 2, 2)
 	forwardMapRemoved.VBucketServerMap.VBucketMap[0] = []int{2, 1}
-	level, msg, ok = l.message(forwardMapRemoved)
-	suite.Require().True(ok)
-	suite.Assert().Equal(LogInfo, level)
-	suite.Assert().Equal("Change to config for bucket [travel-sample] (revision 2.1 -> 2.2) [FAST_FORWARD_MAP] from localhost: {...}", msg)
+	suite.waitForLogLine(receive(forwardMapRemoved), LogInfo,
+		"Change to config for bucket [travel-sample] (revision 2.1 -> 2.2) [FAST_FORWARD_MAP] from localhost: {...}")
 
-	level, msg, ok = l.message(cfgWithRev("", 1, 5))
-	suite.Require().True(ok)
-	suite.Assert().Equal(LogInfo, level)
-	suite.Assert().Equal("Saw cluster-level config for the first time, at revision 1.5, from localhost: {...}", msg)
+	suite.waitForLogLine(receive(cfgWithRev("", 1, 5)), LogInfo,
+		"Saw cluster-level config for the first time, at revision 1.5, from localhost: {...}")
 }
 
 func (suite *UnitTestSuite) TestConfigChangeLoggerAfterReset() {
@@ -189,16 +185,15 @@ func (suite *UnitTestSuite) TestConfigChangeLoggerAfterReset() {
 		return cfg
 	}
 	cm := newConfigManager(configManagerProperties{})
-	_, _, ok := cm.configChangeLogger.message(cfgWithRev(1, 10))
-	suite.Require().True(ok)
+	cm.configChangeLogger.ConfigReceived(cfgWithRev(1, 10))
 
 	cm.ResetConfig()
 
-	level, msg, ok := cm.configChangeLogger.message(cfgWithRev(1, 5))
-	suite.Require().True(ok)
-	suite.Assert().Equal(LogInfo, level)
-	suite.Assert().Equal("Saw config for bucket [travel-sample] for the first time, at revision 1.5, from localhost: {...}", msg,
-		"after a reset, a config with a lower revision is logged as the first rather than ignored as older")
+	// After a reset, a config with a lower revision is logged as the first rather than ignored as older.
+	logs := suite.captureLogs()
+	cm.configChangeLogger.ConfigReceived(cfgWithRev(1, 5))
+	suite.waitForLogLine(logs, LogInfo,
+		"Saw config for bucket [travel-sample] for the first time, at revision 1.5, from localhost: {...}")
 }
 
 func (suite *UnitTestSuite) TestConfigChangeLoggerRedaction() {
@@ -208,9 +203,11 @@ func (suite *UnitTestSuite) TestConfigChangeLoggerRedaction() {
 	cfg := suite.loadConfigFromFile("testdata/bucket_config_with_external_addresses.json")
 	cfg.Name = "travel-sample"
 	cfg.raw = "{...}"
+	logs := suite.captureLogs()
 	var l configChangeLogger
-	_, msg, _ := l.message(cfg)
-	suite.Assert().Equal("Saw config for bucket [<md>travel-sample</md>] for the first time, at revision 0.1073, from <sd>localhost</sd>: <sd>{...}</sd>", msg)
+	l.ConfigReceived(cfg)
+	suite.waitForLogLine(logs, LogInfo,
+		"Saw config for bucket [<md>travel-sample</md>] for the first time, at revision 0.1073, from <sd>localhost</sd>: <sd>{...}</sd>")
 }
 
 func (suite *UnitTestSuite) TestUnparsableConfigMessage() {
