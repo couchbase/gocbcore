@@ -30,7 +30,10 @@ type configManagementComponent struct {
 
 	seenConfig bool
 
-	configChangeLogger configChangeLogger
+	// lastReceivedConfig is the latest config received, for logging. It can be newer than currentConfig, as a config
+	// is recorded here before it is checked and applied.
+	lastReceivedConfig     *cfgBucket
+	lastReceivedConfigLock sync.Mutex
 
 	configFetcher      *cccpConfigFetcher
 	configFetchSig     chan struct{}
@@ -104,7 +107,7 @@ func (cm *configManagementComponent) OnNewConfig(cfg *cfgBucket) {
 func (cm *configManagementComponent) onNewConfig(cfg *cfgBucket) bool {
 	// Log the received config before acting on it, so that the logs show what the server sent even if it is then
 	// mishandled.
-	cm.configChangeLogger.ConfigReceived(cfg)
+	cm.logReceivedConfig(cfg)
 
 	var routeCfg *routeConfig
 	cm.configLock.Lock()
@@ -159,6 +162,52 @@ func (cm *configManagementComponent) onNewConfig(cfg *cfgBucket) bool {
 	}
 
 	return true
+}
+
+func (cm *configManagementComponent) logReceivedConfig(cfg *cfgBucket) {
+	cm.lastReceivedConfigLock.Lock()
+	last := cm.lastReceivedConfig
+	isNewer := last == nil || revIsNewer(cfg.Rev, cfg.RevEpoch, last.Rev, last.RevEpoch)
+	if isNewer {
+		cm.lastReceivedConfig = cfg
+	}
+	cm.lastReceivedConfigLock.Unlock()
+
+	// A config with the same revision, which every node sends, is not logged.
+	if !isNewer && cfg.Rev == last.Rev && cfg.RevEpoch == last.RevEpoch {
+		return
+	}
+
+	label := "cluster-level config"
+	if cfg.Name != "" {
+		label = fmt.Sprintf("config for bucket [%s]", maybeRedactMetaData(cfg.Name))
+	}
+	source := maybeRedactSystemData(cfg.SourceHostname)
+
+	if !isNewer {
+		logDebugf("Ignored %s from %s: revision %s is older than current %s",
+			label, source, cfg.revisionString(), last.revisionString())
+		return
+	}
+
+	var categories configChangeCategories
+	if last != nil {
+		categories = configChanges(last, cfg)
+		if !categories.Meaningful() {
+			return
+		}
+	}
+
+	raw := cfg.raw
+	if isLogRedactionLevelFull() {
+		raw = redactSystemData(raw)
+	}
+	if last == nil {
+		logInfof("Saw %s for the first time, at revision %s, from %s: %s", label, cfg.revisionString(), source, raw)
+		return
+	}
+	logInfof("Change to %s (revision %s -> %s) [%s] from %s: %s",
+		label, last.revisionString(), cfg.revisionString(), categories, source, raw)
 }
 
 func (cm *configManagementComponent) RefreshConfig(snapshot *pipelineSnapshot) {
@@ -297,7 +346,11 @@ func (cm *configManagementComponent) ResetConfig() {
 	}
 	cm.configLock.Unlock()
 
-	cm.configChangeLogger.Reset()
+	// Forget the latest config received, so that the next one is logged as the first: it may come from a different
+	// cluster, with lower revisions.
+	cm.lastReceivedConfigLock.Lock()
+	cm.lastReceivedConfig = nil
+	cm.lastReceivedConfigLock.Unlock()
 }
 
 func (cm *configManagementComponent) AddConfigWatcher(watcher routeConfigWatcher) {

@@ -128,11 +128,11 @@ func (suite *UnitTestSuite) TestConfigChangeLogger() {
 		cfg.raw = "{...}"
 		return cfg
 	}
-	var l configChangeLogger
+	var cm configManagementComponent
 	// receive passes cfg to the logger, and returns the lines logged while it handled it.
 	receive := func(cfg *cfgBucket) *capturedLogs {
 		logs := suite.captureLogs()
-		l.ConfigReceived(cfg)
+		cm.logReceivedConfig(cfg)
 		return logs
 	}
 
@@ -170,9 +170,18 @@ func (suite *UnitTestSuite) TestConfigChangeLogger() {
 	forwardMapRemoved.VBucketServerMap.VBucketMap[0] = []int{2, 1}
 	suite.waitForLogLine(receive(forwardMapRemoved), LogInfo,
 		"Change to config for bucket [travel-sample] (revision 2.1 -> 2.2) [FAST_FORWARD_MAP] from localhost: {...}")
+}
 
-	suite.waitForLogLine(receive(cfgWithRev("", 1, 5)), LogInfo,
-		"Saw cluster-level config for the first time, at revision 1.5, from localhost: {...}")
+func (suite *UnitTestSuite) TestConfigChangeLoggerClusterLevel() {
+	cfg := suite.loadConfigFromFile("testdata/bucket_config_with_external_addresses.json")
+	cfg.Name = ""
+	cfg.RevEpoch = 1
+	cfg.Rev = 5
+	cfg.raw = "{...}"
+	logs := suite.captureLogs()
+	var cm configManagementComponent
+	cm.logReceivedConfig(cfg)
+	suite.waitForLogLine(logs, LogInfo, "Saw cluster-level config for the first time, at revision 1.5, from localhost: {...}")
 }
 
 func (suite *UnitTestSuite) TestConfigChangeLoggerAfterReset() {
@@ -185,13 +194,13 @@ func (suite *UnitTestSuite) TestConfigChangeLoggerAfterReset() {
 		return cfg
 	}
 	cm := newConfigManager(configManagerProperties{})
-	cm.configChangeLogger.ConfigReceived(cfgWithRev(1, 10))
+	cm.logReceivedConfig(cfgWithRev(1, 10))
 
 	cm.ResetConfig()
 
 	// After a reset, a config with a lower revision is logged as the first rather than ignored as older.
 	logs := suite.captureLogs()
-	cm.configChangeLogger.ConfigReceived(cfgWithRev(1, 5))
+	cm.logReceivedConfig(cfgWithRev(1, 5))
 	suite.waitForLogLine(logs, LogInfo,
 		"Saw config for bucket [travel-sample] for the first time, at revision 1.5, from localhost: {...}")
 }
@@ -204,8 +213,8 @@ func (suite *UnitTestSuite) TestConfigChangeLoggerRedaction() {
 	cfg.Name = "travel-sample"
 	cfg.raw = "{...}"
 	logs := suite.captureLogs()
-	var l configChangeLogger
-	l.ConfigReceived(cfg)
+	var cm configManagementComponent
+	cm.logReceivedConfig(cfg)
 	suite.waitForLogLine(logs, LogInfo,
 		"Saw config for bucket [<md>travel-sample</md>] for the first time, at revision 0.1073, from <sd>localhost</sd>: <sd>{...}</sd>")
 }
