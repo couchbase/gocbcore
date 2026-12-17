@@ -151,6 +151,12 @@ func (mux *kvMux) OnNewRouteConfig(cfg *routeConfig) {
 		return
 	}
 
+	if oldMuxState.RevID() > -1 && newMuxState.RevID() == -1 {
+		// An SRV refresh that finds only unknown addresses applies a placeholder config after a real one. Re-arm the
+		// channel so that BlockUntilFirstConfig waits for the next real config.
+		mux.hasSeenConfigCh = make(chan struct{})
+	}
+
 	if oldMuxState.RevID() == -1 && newMuxState.RevID() > -1 {
 		if cfg.name != "" && mux.collectionsEnabled && !newMuxState.collectionsSupported {
 			logDebugf("Collections disabled as unsupported")
@@ -694,9 +700,18 @@ func (mux *kvMux) PipelineSnapshot() (*pipelineSnapshot, error) {
 	}, nil
 }
 
+// stateAndConfigCh returns the current state and the channel that is closed when the next real config is applied.
+// They are read together so that the channel corresponds to the given state.
+func (mux *kvMux) stateAndConfigCh() (*kvMuxState, chan struct{}) {
+	mux.muxStateWriteLock.Lock()
+	defer mux.muxStateWriteLock.Unlock()
+
+	return mux.getState(), mux.hasSeenConfigCh
+}
+
 func (mux *kvMux) BlockUntilFirstConfig(deadline time.Time, operationID string, cb func(*kvMuxState, error)) (PendingOp, error) {
 	// No point in doing anything if we're shutdown.
-	clientMux := mux.getState()
+	clientMux, hasSeenConfigCh := mux.stateAndConfigCh()
 	if clientMux == nil {
 		return nil, errShutdown
 	}
@@ -718,26 +733,36 @@ func (mux *kvMux) BlockUntilFirstConfig(deadline time.Time, operationID string, 
 
 	start := time.Now()
 	go func() {
-		select {
-		case <-mux.shutdownSig:
-			cb(nil, errShutdown)
-		case <-op.cancelCh:
-			cb(nil, errRequestCanceled)
-		case <-deadlineCh:
-			cb(nil, &TimeoutError{
-				InnerError:   errUnambiguousTimeout,
-				OperationID:  operationID,
-				TimeObserved: time.Since(start),
-			})
-		case <-mux.hasSeenConfigCh:
-			// This clientMux we already have isn't the currently applied one.
-			clientMux := mux.getState()
-			if clientMux == nil {
+		for {
+			select {
+			case <-mux.shutdownSig:
 				cb(nil, errShutdown)
 				return
-			}
+			case <-op.cancelCh:
+				cb(nil, errRequestCanceled)
+				return
+			case <-deadlineCh:
+				cb(nil, &TimeoutError{
+					InnerError:   errUnambiguousTimeout,
+					OperationID:  operationID,
+					TimeObserved: time.Since(start),
+				})
+				return
+			case <-hasSeenConfigCh:
+				// This clientMux we already have isn't the currently applied one.
+				clientMux, hasSeenConfigCh = mux.stateAndConfigCh()
+				if clientMux == nil {
+					cb(nil, errShutdown)
+					return
+				}
 
-			cb(clientMux, nil)
+				if clientMux.RevID() > -1 {
+					cb(clientMux, nil)
+					return
+				}
+				// A placeholder config was applied after the config that closed the channel, so wait on the re-armed
+				// channel for the next real config.
+			}
 		}
 	}()
 
