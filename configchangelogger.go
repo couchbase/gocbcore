@@ -38,11 +38,18 @@ func (l *configChangeLogger) Reset() {
 // there when it is received.
 func (l *configChangeLogger) message(cfg *cfgBucket) (level LogLevel, msg string, ok bool) {
 	l.lock.Lock()
-	defer l.lock.Unlock()
-
-	// Compare first, so that a config with the same revision, which every node sends, costs nothing more.
 	last := l.last[cfg.Name]
-	if last != nil && cfg.Rev == last.Rev && cfg.RevEpoch == last.RevEpoch {
+	isNewer := last == nil || revIsNewer(cfg.Rev, cfg.RevEpoch, last.Rev, last.RevEpoch)
+	if isNewer {
+		if l.last == nil {
+			l.last = make(map[string]*cfgBucket)
+		}
+		l.last[cfg.Name] = cfg
+	}
+	l.lock.Unlock()
+
+	// A config with the same revision, which every node sends, is not logged.
+	if !isNewer && cfg.Rev == last.Rev && cfg.RevEpoch == last.RevEpoch {
 		return 0, "", false
 	}
 
@@ -52,15 +59,10 @@ func (l *configChangeLogger) message(cfg *cfgBucket) (level LogLevel, msg string
 	}
 	source := maybeRedactSystemData(cfg.SourceHostname)
 
-	if last != nil && !revIsNewer(cfg.Rev, cfg.RevEpoch, last.Rev, last.RevEpoch) {
+	if !isNewer {
 		return LogDebug, fmt.Sprintf("Ignored %s from %s: revision %s is older than current %s",
 			label, source, cfg.revisionString(), last.revisionString()), true
 	}
-
-	if l.last == nil {
-		l.last = make(map[string]*cfgBucket)
-	}
-	l.last[cfg.Name] = cfg
 
 	var categories configChangeCategories
 	if last != nil {
