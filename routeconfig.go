@@ -168,20 +168,20 @@ func (config *routeConfig) ContainsBucketCapability(needleCap string) bool {
 }
 
 func (config *routeConfig) IsNewerThan(oldCfg *routeConfig) bool {
-	if config.revEpoch < oldCfg.revEpoch {
-		logDebugf("Ignoring new configuration as it has an older revision epoch. Old: %d, new: %d", oldCfg.revEpoch, config.revEpoch)
-		return false
-	} else if config.revEpoch == oldCfg.revEpoch {
-		if config.revID == 0 {
-			logDebugf("Unversioned configuration data, switching.")
-		} else if config.revID == oldCfg.revID {
-			logDebugf("Ignoring configuration with identical revision number - %d", config.revID)
-			return false
-		} else if config.revID < oldCfg.revID {
-			logDebugf("Ignoring new configuration as it has an older revision id. Old: %d, new: %d", oldCfg.revID, config.revID)
-			return false
-		}
+	if config.revEpoch == oldCfg.revEpoch && config.revID == 0 {
+		logDebugf("Unversioned configuration data, switching.")
+		return true
 	}
 
-	return true
+	if revIsNewer(config.revID, config.revEpoch, oldCfg.revID, oldCfg.revEpoch) {
+		return true
+	}
+
+	if config.revID == oldCfg.revID && config.revEpoch == oldCfg.revEpoch {
+		logDebugf("Ignoring configuration with identical revision number - %d.%d", config.revEpoch, config.revID)
+	} else {
+		logDebugf("Ignoring new configuration as it has an older revision. Old: %d.%d, new: %d.%d",
+			oldCfg.revEpoch, oldCfg.revID, config.revEpoch, config.revID)
+	}
+	return false
 }

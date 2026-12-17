@@ -30,6 +30,8 @@ type configManagementComponent struct {
 
 	seenConfig bool
 
+	configChangeLogger configChangeLogger
+
 	configFetcher      *cccpConfigFetcher
 	configFetchSig     chan struct{}
 	configFetchSigLock sync.Mutex
@@ -100,6 +102,10 @@ func (cm *configManagementComponent) OnNewConfig(cfg *cfgBucket) {
 }
 
 func (cm *configManagementComponent) onNewConfig(cfg *cfgBucket) bool {
+	// Log the received config before acting on it, so that the logs show what the server sent even if it is then
+	// mishandled.
+	cm.configChangeLogger.ConfigReceived(cfg)
+
 	var routeCfg *routeConfig
 	cm.configLock.Lock()
 	if cm.seenConfig {
@@ -290,6 +296,8 @@ func (cm *configManagementComponent) ResetConfig() {
 		revID: -1,
 	}
 	cm.configLock.Unlock()
+
+	cm.configChangeLogger.Reset()
 }
 
 func (cm *configManagementComponent) AddConfigWatcher(watcher routeConfigWatcher) {
