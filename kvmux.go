@@ -162,17 +162,43 @@ func (mux *kvMux) OnNewRouteConfig(cfg *routeConfig) {
 	if !mux.collectionsEnabled {
 		// If collections just aren't enabled then we never need to refresh the connections because collections
 		// have come online.
-		mux.pipelineTakeover(oldMuxState, newMuxState)
+		mux.pipelineTakeover(oldMuxState, newMuxState, removedNodeCloseReason(oldMuxState, cfg))
 	} else if oldMuxState.RevID() == -1 || oldMuxState.collectionsSupported == newMuxState.collectionsSupported {
 		// Get the new muxer to takeover the pipelines from the older one
-		mux.pipelineTakeover(oldMuxState, newMuxState)
+		mux.pipelineTakeover(oldMuxState, newMuxState, removedNodeCloseReason(oldMuxState, cfg))
 	} else {
 		// Collections support has changed so we need to reconnect all connections in order to support the new
 		// state.
-		mux.reconnectPipelines(oldMuxState, newMuxState, true)
+		mux.reconnectPipelines(oldMuxState, newMuxState, true, collectionsReconnectCloseReason(cfg))
 	}
 
 	mux.requeueRequests(oldMuxState)
+}
+
+// removedNodeCloseReason is why connections to addresses that are not in cfg are closed when it is applied.
+func removedNodeCloseReason(oldMuxState *kvMuxState, cfg *routeConfig) string {
+	switch {
+	case cfg.revID == -1:
+		// A placeholder config of seed addresses.  Once there are connections to close, it is only applied when the DNS
+		// SRV record changes.
+		return "DNS SRV record changed"
+	case oldMuxState.RevID() == -1:
+		// The seed addresses are as the application gave them, which may not be how the config names the same nodes.
+		return fmt.Sprintf("seed address not in the first config (revision %s)", cfg.revisionString())
+	default:
+		return fmt.Sprintf("node removed in revision %s", cfg.revisionString())
+	}
+}
+
+// collectionsReconnectCloseReason is why connections are closed when applying cfg changes whether collections are
+// supported.
+func collectionsReconnectCloseReason(cfg *routeConfig) string {
+	if cfg.revID == -1 {
+		// A placeholder config applied when the DNS SRV record changes, which cannot say whether collections are
+		// supported.
+		return "reconnecting as the DNS SRV record changed"
+	}
+	return fmt.Sprintf("reconnecting as collections support changed in revision %s", cfg.revisionString())
 }
 
 func (mux *kvMux) SetPostCompleteErrorHandler(handler postCompleteErrorHandler) {
@@ -590,12 +616,12 @@ func (mux *kvMux) ReconfigureSecurity(tlsConfig *dynTLSConfig, authMechanisms []
 	atomic.SwapPointer(&mux.muxPtr, unsafe.Pointer(newMuxState))
 
 	if reconnectConnections {
-		mux.reconnectPipelines(muxState, newMuxState, includeReconnectLocal)
+		mux.reconnectPipelines(muxState, newMuxState, includeReconnectLocal, "reconnecting as security settings changed")
 	} else {
 		// When not reconnecting, preserve existing pipeline clients so that
 		// current KV connections remain active while updating the security
 		// config for any future connections.
-		mux.pipelineTakeover(muxState, newMuxState)
+		mux.pipelineTakeover(muxState, newMuxState, "security settings changed")
 	}
 	mux.muxStateWriteLock.Unlock()
 }
@@ -636,7 +662,7 @@ func (mux *kvMux) ReauthenticateAuthBearer(auth AuthProviderJWT, deadline time.T
 						if err != nil {
 							logDebugf("Closing memdclient on reauth failure: %s", err)
 							go func() {
-								if err := client.Close(); err != nil {
+								if err := client.closeWithReason(memdCloseReason{description: "reauthentication failed", err: err}); err != nil {
 									logDebugf("failed to shut down memdclient on reauth failure: %s", err)
 								}
 							}()
@@ -648,7 +674,7 @@ func (mux *kvMux) ReauthenticateAuthBearer(auth AuthProviderJWT, deadline time.T
 				err = client.SendRequest(req)
 				if err != nil {
 					logDebugf("Closing memdclient on reauth dispatch failure: %s", err)
-					if err := client.Close(); err != nil {
+					if err := client.closeWithReason(memdCloseReason{description: "failed to send reauthentication", err: err}); err != nil {
 						logDebugf("failed to shut down memdclient on reauth dispatch failure: %s", err)
 					}
 				}
@@ -679,7 +705,7 @@ func (mux *kvMux) UpdateTLS(tls *dynTLSConfig, auth AuthProvider) {
 		return
 	}
 
-	mux.pipelineTakeover(muxState, newState)
+	mux.pipelineTakeover(muxState, newState, "TLS settings changed")
 	mux.muxStateWriteLock.Unlock()
 }
 
@@ -1047,8 +1073,12 @@ func (mux *kvMux) newKVMuxState(cfg *routeConfig, tlsConfig *dynTLSConfig, authM
 			CanonicalAddress: trimSchemePrefix(endpoint.CanonicalAddress),
 		}
 
-		getCurClientFn := func(cancelSig <-chan struct{}) (*memdClient, error) {
-			return mux.dialer.SlowDialMemdClient(cancelSig, trimmedEndpoint, tlsConfig, mux.getAuth, authMechanisms,
+		inTopology := func() bool {
+			return mux.isNodeInTopology(trimmedEndpoint.Address)
+		}
+		getCurClientFn := func(cancelSig <-chan struct{}, attempt int) (*memdClient, error) {
+			return mux.dialer.SlowDialMemdClient(cancelSig, trimmedEndpoint,
+				attempt, inTopology, tlsConfig, mux.getAuth, authMechanisms,
 				mux.handleOpRoutingResp, mux.handleServerRequest)
 		}
 		pipeline := newPipeline(&newMemdPipelineOptions{
@@ -1067,6 +1097,23 @@ func (mux *kvMux) newKVMuxState(cfg *routeConfig, tlsConfig *dynTLSConfig, authM
 		newDeadPipeline(mux.queueSize))
 }
 
+// isNodeInTopology reports whether address is a KV endpoint in the current topology.  It reports true when the mux has
+// shut down, as it cannot tell.
+func (mux *kvMux) isNodeInTopology(address string) bool {
+	clientMux := mux.getState()
+	if clientMux == nil {
+		return true
+	}
+
+	for _, ep := range clientMux.kvServerList {
+		if trimSchemePrefix(ep.Address) == address {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (mux *kvMux) getAuth() (AuthProvider, error) {
 	clientMux := mux.getState()
 	if clientMux == nil {
@@ -1076,7 +1123,13 @@ func (mux *kvMux) getAuth() (AuthProvider, error) {
 	return clientMux.auth, nil
 }
 
-func (mux *kvMux) reconnectPipelines(oldMuxState *kvMuxState, newMuxState *kvMuxState, reconnectSeed bool) {
+// reconnectPipelines replaces all the old pipelines with the new ones, closing their connections with closeReason.
+func (mux *kvMux) reconnectPipelines(
+	oldMuxState *kvMuxState,
+	newMuxState *kvMuxState,
+	reconnectSeed bool,
+	closeReason string,
+) {
 	oldPipelines := list.New()
 
 	for _, pipeline := range oldMuxState.pipelines {
@@ -1107,7 +1160,7 @@ func (mux *kvMux) reconnectPipelines(oldMuxState *kvMuxState, newMuxState *kvMux
 		clients := pipeline.GracefulClose()
 
 		for _, client := range clients {
-			mux.closeMemdClient(client, errForcedReconnect)
+			mux.closeMemdClient(client, errForcedReconnect, closeReason)
 		}
 	}
 }
@@ -1141,9 +1194,13 @@ func (mux *kvMux) requeueRequests(oldMuxState *kvMuxState) {
 
 // closeMemdClient will gracefully close the memdclient, spinning up a goroutine to watch for when the client
 // shuts down. The error provided is the error sent to any callback handlers for persistent operations which are
-// currently live in the client.
-func (mux *kvMux) closeMemdClient(client *memdClient, err error) {
+// currently live in the client.  closeReason is logged as why the connection was closed.
+func (mux *kvMux) closeMemdClient(client *memdClient, err error, closeReason string) {
 	mux.clientCloseWg.Add(1)
+	client.setCloseReason(memdCloseReason{
+		planned:     true,
+		description: closeReason,
+	})
 	client.GracefulClose(err)
 	go func(client *memdClient) {
 		select {
@@ -1180,7 +1237,9 @@ func (mux *kvMux) stealPipeline(address string, oldPipelines *list.List) *memdPi
 	return nil
 }
 
-func (mux *kvMux) pipelineTakeover(oldMux, newMux *kvMuxState) {
+// pipelineTakeover moves connections from the old pipelines to the new ones for the same address.  Connections to
+// addresses that are no longer present are closed with removedReason.
+func (mux *kvMux) pipelineTakeover(oldMux, newMux *kvMuxState, removedReason string) {
 	oldPipelines := list.New()
 
 	// Gather all our old pipelines up for takeover and what not
@@ -1210,7 +1269,7 @@ func (mux *kvMux) pipelineTakeover(oldMux, newMux *kvMuxState) {
 
 		clients := pipeline.GracefulClose()
 		for _, client := range clients {
-			mux.closeMemdClient(client, nil)
+			mux.closeMemdClient(client, nil, removedReason)
 		}
 	}
 
