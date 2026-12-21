@@ -178,6 +178,14 @@ func (pipecli *memdPipelineClient) ioLoop(client *memdClient) {
 		}
 
 		err := client.SendRequest(req)
+		if errors.Is(err, ErrRequestCanceled) {
+			// The request was cancelled, e.g. by its timeout, after it left the queue and before it was written.
+			// Whoever cancelled it has already completed it, and nothing was written, so the connection is still
+			// usable and we move on to the next request.
+			logDebugf("Pipeline client `%s/%p` skipped request OP=0x%x as it was cancelled before it was written",
+				pipecli.address, pipecli, req.Command)
+			continue
+		}
 		if err != nil {
 			logDebugf("Pipeline client `%s/%p` encountered a socket write error: %v", pipecli.address, pipecli, err)
 
