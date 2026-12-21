@@ -557,6 +557,25 @@ func (config SeedConfig) fromSpec(spec connstr.ResolvedConnSpec) (SeedConfig, er
 	return config, nil
 }
 
+// logInitialSRVLookup logs the DNS SRV lookup made while resolving a connection string.
+func logInitialSRVLookup(connSpec connstr.ConnSpec, resolved connstr.ResolvedConnSpec, duration time.Duration) {
+	recordName := connSpec.SrvRecordName()
+	if recordName == "" {
+		return
+	}
+	lookup := srvLookupInfo{
+		host:       connSpec.Addresses[0].Host,
+		recordName: recordName,
+		duration:   duration,
+		err:        resolved.SrvLookupErr,
+	}
+	// If the lookup found no records, MemdHosts holds the hostname itself and not lookup results.
+	if resolved.SrvRecord != nil {
+		lookup.records = resolved.MemdHosts
+	}
+	logSRVLookup(lookup)
+}
+
 func (config SeedConfig) redacted() SeedConfig {
 	newConfig := SeedConfig{
 		HTTPAddrs: config.HTTPAddrs,
@@ -660,10 +679,12 @@ func (config *AgentConfig) FromConnStr(connStr string) error {
 		return err
 	}
 
+	resolveStart := time.Now()
 	spec, err := connstr.Resolve(baseSpec)
 	if err != nil {
 		return err
 	}
+	logInitialSRVLookup(baseSpec, spec, time.Since(resolveStart))
 
 	if spec.Bucket != "" {
 		config.BucketName = spec.Bucket

@@ -3,6 +3,7 @@ package gocbcore
 import (
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/couchbase/gocbcore/v10/connstr"
 )
@@ -162,10 +163,12 @@ func (config *DCPAgentConfig) FromConnStr(connStr string) error {
 		return err
 	}
 
+	resolveStart := time.Now()
 	spec, err := connstr.Resolve(baseSpec)
 	if err != nil {
 		return err
 	}
+	logInitialSRVLookup(baseSpec, spec, time.Since(resolveStart))
 
 	config.DCPConfig, err = config.DCPConfig.fromSpec(spec)
 	if err != nil {

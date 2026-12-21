@@ -1,6 +1,8 @@
 package connstr
 
 import (
+	"errors"
+	"net"
 	"testing"
 )
 
@@ -418,4 +420,24 @@ func TestParseNSServer(t *testing.T) {
 		"1.2.3.4", DefaultHttpPort,
 	}, true, true, true)
 
+}
+
+func TestResolveRecordsSrvLookup(t *testing.T) {
+	rcs := resolveOrDie(t, parseOrDie(t, "couchbases://cb.invalid"))
+	if rcs.SrvRecord != nil {
+		t.Fatalf("Expected the DNS SRV lookup for an .invalid hostname to find no records")
+	}
+	dnsErr, ok := errors.AsType[*net.DNSError](rcs.SrvLookupErr)
+	if !ok {
+		t.Fatalf("Expected a DNS error from the lookup, got %v", rcs.SrvLookupErr)
+	}
+	if dnsErr.Name != "_couchbases._tcp.cb.invalid" || !dnsErr.IsNotFound {
+		t.Fatalf("Expected a not found DNS error for _couchbases._tcp.cb.invalid, got %v", dnsErr)
+	}
+
+	for _, connStr := range []string{"couchbase://10.0.0.1", "couchbase://cb.invalid:11210", "couchbase://a.invalid,b.invalid"} {
+		if rcs := resolveOrDie(t, parseOrDie(t, connStr)); rcs.SrvLookupErr != nil {
+			t.Fatalf("Expected no DNS SRV lookup for %s", connStr)
+		}
+	}
 }

@@ -4,6 +4,7 @@ package gocbcore
 
 import (
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/couchbase/gocbcore/v10/connstr"
 )
 
 // Agent represents the base client handling connections to a Couchbase Server.
@@ -797,18 +800,21 @@ func maybeRefreshSRVRecord(agent srvAgent) {
 }
 
 func attemptSRVRefresh(agent srvAgent, srvDetails *srvDetails) {
-	logInfof("Refreshing SRV record: %s", srvDetails.Record)
+	record := srvDetails.Record
+	lookup := srvLookupInfo{
+		host:         record.Host,
+		recordName:   fmt.Sprintf("_%s._%s.%s", record.Scheme, record.Proto, record.Host),
+		reResolution: true,
+	}
 
 	var addrs []*net.SRV
 	for {
-		_, lookupAddrs, err := net.LookupSRV(srvDetails.Record.Scheme, srvDetails.Record.Proto, srvDetails.Record.Host)
+		start := time.Now()
+		_, lookupAddrs, err := net.LookupSRV(record.Scheme, record.Proto, record.Host)
+		lookup.duration = time.Since(start)
+		lookup.err = err
 		if err != nil {
-			if isLogRedactionLevelFull() {
-				logInfof("Failed to lookup SRV record: %s", redactSystemData(err))
-			} else {
-				logInfof("Failed to lookup SRV record: %s", err)
-			}
-
+			logSRVLookup(lookup)
 			return
 		}
 
@@ -817,6 +823,7 @@ func attemptSRVRefresh(agent srvAgent, srvDetails *srvDetails) {
 		if len(addrs) > 0 {
 			break
 		}
+		logSRVLookup(lookup)
 
 		select {
 		case <-agent.stopped():
@@ -835,24 +842,21 @@ func attemptSRVRefresh(agent srvAgent, srvDetails *srvDetails) {
 		memdAddrs = srvDetails.Addrs.NonSSLEndpoints
 	}
 
-	logAddrs := append([]routeEndpoint(nil), memdAddrs...)
-	if isLogRedactionLevelFull() {
-		for i, addr := range logAddrs {
-			logAddrs[i].Address = redactSystemData(addr)
-		}
-	}
-	logInfof("Found new addrs for SRV record: %v", logAddrs)
-
 	for _, addr := range addrs {
-		host := fmt.Sprintf("%s:%d", strings.TrimSuffix(addr.Target, "."), addr.Port)
+		target := strings.TrimSuffix(addr.Target, ".")
+		lookup.records = append(lookup.records, connstr.Address{Host: target, Port: int(addr.Port)})
+		host := fmt.Sprintf("%s:%d", target, addr.Port)
 		for _, seed := range memdAddrs {
 			if host == seed.Address {
-				logInfof("Found already known matching address, not refreshing system")
-				return
+				lookup.matchesSeeds = true
 			}
 		}
 	}
-	logInfof("No matching address known, refreshing system")
+	logSRVLookup(lookup)
+	if lookup.matchesSeeds {
+		// The cluster has not moved.
+		return
+	}
 
 	agent.resetConfig()
 
@@ -887,6 +891,118 @@ func attemptSRVRefresh(agent srvAgent, srvDetails *srvDetails) {
 	// Update the addresses we hold so that if the SRV changes again then we can correctly check the new vs old
 	// addresses.
 	agent.setSRVAddrs(kvServerList)
+}
+
+// srvLookupInfo describes a DNS SRV lookup, for logging.
+type srvLookupInfo struct {
+	host         string
+	recordName   string
+	records      []connstr.Address
+	duration     time.Duration
+	err          error
+	reResolution bool
+	matchesSeeds bool
+}
+
+func logSRVLookup(lookup srvLookupInfo) {
+	if msg, warn := srvLookupMessage(lookup); warn {
+		logWarnf("%s", msg)
+	} else {
+		logInfof("%s", msg)
+	}
+}
+
+// srvLookupMessage describes a DNS SRV lookup. warn is true if it did not find records and there is evidence that
+// DNS SRV was intended. Otherwise not finding a record is normal, so the message reads as normal operation.
+func srvLookupMessage(lookup srvLookupInfo) (msg string, warn bool) {
+	host, recordName := maybeRedactSystemData(lookup.host), maybeRedactSystemData(lookup.recordName)
+	records := make([]string, len(lookup.records))
+	for i, record := range lookup.records {
+		records[i] = maybeRedactSystemData(fmt.Sprintf("%s:%d", record.Host, record.Port))
+	}
+	duration := lookup.duration.Round(time.Millisecond)
+	kind := "lookup"
+	if lookup.reResolution {
+		kind = "re-resolution"
+	}
+
+	if lookup.err == nil && len(records) > 0 {
+		msg = fmt.Sprintf("DNS SRV %s for %s (%s) found %d records in %s", kind, host, recordName, len(records), duration)
+		if lookup.reResolution {
+			if lookup.matchesSeeds {
+				msg += ", which include a current seed node"
+			} else {
+				msg += ", which differ from the current seed nodes"
+			}
+		}
+		return msg + ": " + strings.Join(records, ", "), false
+	}
+
+	outcome, detail := srvLookupOutcome(lookup.err)
+	if evidence := srvLookupEvidence(lookup.host, lookup.reResolution); evidence != "" {
+		next := "so treating it as a regular hostname"
+		if lookup.reResolution {
+			next = "keeping the current seed nodes"
+		}
+		if outcome != "TIMEOUT" {
+			outcome = fmt.Sprintf("%s (%s)", outcome, detail)
+		}
+		return fmt.Sprintf("DNS SRV %s for %s (%s): %s after %s, %s.  %s", kind, host, recordName, outcome, duration,
+			next, evidence), true
+	}
+
+	switch outcome {
+	case "NO_RECORD":
+		return fmt.Sprintf("No DNS SRV record for %s (%s, NO_RECORD: %s, %s), so treating it as a regular hostname", host,
+			recordName, detail, duration), false
+	case "TIMEOUT":
+		return fmt.Sprintf("Treating %s as a regular hostname, as its DNS SRV lookup did not complete in time (%s, TIMEOUT, %s)",
+			host, recordName, duration), false
+	default:
+		return fmt.Sprintf("Treating %s as a regular hostname, as its DNS SRV lookup returned no records (%s, ERROR: %s, %s)",
+			host, recordName, detail, duration), false
+	}
+}
+
+// srvLookupOutcome classifies a DNS SRV lookup that found no records, as NO_RECORD, TIMEOUT or ERROR, with the
+// underlying error.
+func srvLookupOutcome(err error) (outcome string, detail string) {
+	if err == nil {
+		return "NO_RECORD", "no records returned"
+	}
+	// Error text is system data, as it can contain the record name or the DNS server address. The one exception is the
+	// fixed "no such host" text of a not found DNSError.
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		switch {
+		case dnsErr.IsNotFound:
+			return "NO_RECORD", dnsErr.Err
+		case dnsErr.IsTimeout:
+			return "TIMEOUT", maybeRedactSystemData(dnsErr.Err)
+		default:
+			return "ERROR", maybeRedactSystemData(dnsErr.Err)
+		}
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "TIMEOUT", maybeRedactSystemData(err)
+	}
+	return "ERROR", maybeRedactSystemData(err)
+}
+
+// srvLookupEvidence returns the evidence that DNS SRV was intended, or "" if there is none.
+func srvLookupEvidence(host string, reResolution bool) string {
+	host = strings.ToLower(host)
+	switch {
+	case reResolution:
+		// A re-resolution only happens after an earlier lookup found records.
+		return "An earlier lookup found records, so DNS SRV is in use."
+	case strings.HasSuffix(host, ".cloud.couchbase.com"):
+		return "This is a Capella hostname, which requires DNS SRV, so bootstrap will likely fail.  Check DNS resolution from this machine."
+	case strings.HasPrefix(host, "_couchbase._tcp.") || strings.HasPrefix(host, "_couchbases._tcp."):
+		return "The hostname is a DNS SRV record name, so DNS SRV was intended."
+	}
+	return ""
 }
 
 func authMechanismsFromConfig(authProvider AuthProvider, authMechanisms []AuthMechanism, useTLS bool) []AuthMechanism {
