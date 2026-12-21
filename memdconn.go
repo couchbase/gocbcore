@@ -144,6 +144,7 @@ func dialMemdConn(ctx context.Context, ep routeEndpoint, tlsConfig *tls.Config, 
 
 	tcpConn, isTCPConn := baseConn.(*net.TCPConn)
 	if !isTCPConn || tcpConn == nil {
+		_ = baseConn.Close()
 		return nil, errCliInternalError
 	}
 
@@ -154,9 +155,12 @@ func dialMemdConn(ctx context.Context, ep routeEndpoint, tlsConfig *tls.Config, 
 
 	var conn io.ReadWriteCloser = tcpConn
 	if tlsConfig != nil {
+		handshakeCtx, cancel := context.WithDeadline(ctx, deadline)
 		tlsConn := tls.Client(tcpConn, tlsConfig)
-		err = tlsConn.Handshake()
+		err = tlsConn.HandshakeContext(handshakeCtx)
+		cancel()
 		if err != nil {
+			_ = tcpConn.Close()
 			return nil, err
 		}
 
