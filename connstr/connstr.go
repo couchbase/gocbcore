@@ -206,6 +206,9 @@ type ResolvedConnSpec struct {
 	Bucket       string
 	Options      map[string][]string
 	SrvRecord    *SrvRecord
+
+	// SrvLookupErr is why the DNS SRV lookup failed, if Resolve made one and it failed.
+	SrvLookupErr error
 }
 
 // SrvRecord contains the information about the srv record used to extract addresses.
@@ -257,6 +260,7 @@ func Resolve(connSpec ConnSpec) (out ResolvedConnSpec, err error) {
 	srvScheme, srvProto, srvHost, srvIsValid := connSpec.srvRecord()
 	if srvIsValid {
 		_, addrs, err := net.LookupSRV(srvScheme, srvProto, srvHost)
+		out.SrvLookupErr = err
 		if err == nil && len(addrs) > 0 {
 			srvRecords = addrs
 		}

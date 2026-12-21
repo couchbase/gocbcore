@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/couchbase/gocbcore/v10/connstr"
 	"github.com/couchbase/gocbcore/v10/memd"
 )
 
@@ -3523,4 +3524,107 @@ func dumpManifest(agent *Agent, t *testing.T) {
 		return
 	}
 	<-waitCh
+}
+
+func (suite *UnitTestSuite) TestSRVLookupMessage() {
+	notFound := &net.DNSError{Err: "no such host", Name: "_couchbase._tcp.db.example.com", IsNotFound: true}
+	timeout := &net.DNSError{Err: "i/o timeout", Name: "_couchbases._tcp.db.example.com", IsTimeout: true}
+	servFail := &net.DNSError{Err: "server misbehaving", Name: "_couchbases._tcp.cb.example.com"}
+
+	type tCase struct {
+		name         string
+		lookup       srvLookupInfo
+		expectedMsg  string
+		expectedWarn bool
+	}
+	testCases := []tCase{
+		{
+			name: "found",
+			lookup: srvLookupInfo{host: "cb.example.com", recordName: "_couchbases._tcp.cb.example.com",
+				duration: 12 * time.Millisecond,
+				records:  []connstr.Address{{Host: "node1.example.com", Port: 11207}, {Host: "node2.example.com", Port: 11207}}},
+			expectedMsg: "DNS SRV lookup for cb.example.com (_couchbases._tcp.cb.example.com) found 2 records in 12ms: node1.example.com:11207, node2.example.com:11207",
+		},
+		{
+			name:        "no record",
+			lookup:      srvLookupInfo{host: "db.example.com", recordName: "_couchbase._tcp.db.example.com", duration: 4 * time.Millisecond, err: notFound},
+			expectedMsg: "No DNS SRV record for db.example.com (_couchbase._tcp.db.example.com, NO_RECORD: no such host, 4ms), so treating it as a regular hostname",
+		},
+		{
+			name:        "timeout",
+			lookup:      srvLookupInfo{host: "db.example.com", recordName: "_couchbases._tcp.db.example.com", duration: 500 * time.Millisecond, err: timeout},
+			expectedMsg: "Treating db.example.com as a regular hostname, as its DNS SRV lookup did not complete in time (_couchbases._tcp.db.example.com, TIMEOUT, 500ms)",
+		},
+		{
+			name:        "error",
+			lookup:      srvLookupInfo{host: "db.example.com", recordName: "_couchbases._tcp.db.example.com", duration: time.Millisecond, err: errors.New("no usable nameserver")},
+			expectedMsg: "Treating db.example.com as a regular hostname, as its DNS SRV lookup returned no records (_couchbases._tcp.db.example.com, ERROR: no usable nameserver, 1ms)",
+		},
+		{
+			name: "capella timeout",
+			lookup: srvLookupInfo{host: "cb.abc123.cloud.couchbase.com", recordName: "_couchbases._tcp.cb.abc123.cloud.couchbase.com",
+				duration: 500 * time.Millisecond, err: timeout},
+			expectedMsg: "DNS SRV lookup for cb.abc123.cloud.couchbase.com (_couchbases._tcp.cb.abc123.cloud.couchbase.com): TIMEOUT after 500ms, so treating it as a regular hostname.  " +
+				"This is a Capella hostname, which requires DNS SRV, so bootstrap will likely fail.  Check DNS resolution from this machine.",
+			expectedWarn: true,
+		},
+		{
+			name: "record name given",
+			lookup: srvLookupInfo{host: "_couchbases._tcp.cb.example.com", recordName: "_couchbases._tcp._couchbases._tcp.cb.example.com",
+				duration: 3 * time.Millisecond, err: notFound},
+			expectedMsg: "DNS SRV lookup for _couchbases._tcp.cb.example.com (_couchbases._tcp._couchbases._tcp.cb.example.com): NO_RECORD (no such host) after 3ms, so treating it as a regular hostname.  " +
+				"The hostname is a DNS SRV record name, so DNS SRV was intended.",
+			expectedWarn: true,
+		},
+		{
+			name: "re-resolution error",
+			lookup: srvLookupInfo{host: "cb.example.com", recordName: "_couchbases._tcp.cb.example.com",
+				duration: 31 * time.Millisecond, err: servFail, reResolution: true},
+			expectedMsg: "DNS SRV re-resolution for cb.example.com (_couchbases._tcp.cb.example.com): ERROR (server misbehaving) after 31ms, keeping the current seed nodes.  " +
+				"An earlier lookup found records, so DNS SRV is in use.",
+			expectedWarn: true,
+		},
+		{
+			name: "re-resolution found different records",
+			lookup: srvLookupInfo{host: "cb.example.com", recordName: "_couchbases._tcp.cb.example.com",
+				duration: 9 * time.Millisecond, records: []connstr.Address{{Host: "node4.example.com", Port: 11207}},
+				reResolution: true},
+			expectedMsg: "DNS SRV re-resolution for cb.example.com (_couchbases._tcp.cb.example.com) found 1 records in 9ms, which differ from the current seed nodes: node4.example.com:11207",
+		},
+		{
+			name: "re-resolution found a current seed node",
+			lookup: srvLookupInfo{host: "cb.example.com", recordName: "_couchbases._tcp.cb.example.com",
+				duration: 9 * time.Millisecond, records: []connstr.Address{{Host: "node1.example.com", Port: 11207}},
+				reResolution: true, matchesSeeds: true},
+			expectedMsg: "DNS SRV re-resolution for cb.example.com (_couchbases._tcp.cb.example.com) found 1 records in 9ms, which include a current seed node: node1.example.com:11207",
+		},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			msg, warn := srvLookupMessage(tc.lookup)
+			suite.Assert().Equal(tc.expectedMsg, msg)
+			suite.Assert().Equal(tc.expectedWarn, warn)
+		})
+	}
+
+	suite.Run("redacted", func() {
+		SetLogRedactionLevel(RedactFull)
+		defer SetLogRedactionLevel(RedactNone)
+
+		msg, _ := srvLookupMessage(srvLookupInfo{host: "cb.example.com", recordName: "_couchbases._tcp.cb.example.com",
+			records: []connstr.Address{{Host: "node1.example.com", Port: 11207}}})
+		suite.Assert().Equal("DNS SRV lookup for <sd>cb.example.com</sd> (<sd>_couchbases._tcp.cb.example.com</sd>) found 1 records in 0s: <sd>node1.example.com:11207</sd>", msg)
+
+		msg, _ = srvLookupMessage(srvLookupInfo{host: "db.example.com", recordName: "_couchbases._tcp.db.example.com",
+			err: errors.New("lookup _couchbases._tcp.db.example.com: no usable nameserver")})
+		suite.Assert().Equal("Treating <sd>db.example.com</sd> as a regular hostname, as its DNS SRV lookup returned no records "+
+			"(<sd>_couchbases._tcp.db.example.com</sd>, ERROR: <sd>lookup _couchbases._tcp.db.example.com: no usable nameserver</sd>, 0s)", msg)
+
+		msg, _ = srvLookupMessage(srvLookupInfo{host: "cb.example.com", recordName: "_couchbases._tcp.cb.example.com", reResolution: true,
+			err: &net.DNSError{Err: "dial udp 10.0.0.2:53: connect: network is unreachable", Name: "_couchbases._tcp.cb.example.com"}})
+		suite.Assert().Equal("DNS SRV re-resolution for <sd>cb.example.com</sd> (<sd>_couchbases._tcp.cb.example.com</sd>): "+
+			"ERROR (<sd>dial udp 10.0.0.2:53: connect: network is unreachable</sd>) after 0s, keeping the current seed nodes.  "+
+			"An earlier lookup found records, so DNS SRV is in use.", msg)
+	})
 }
