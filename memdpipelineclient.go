@@ -81,7 +81,7 @@ func (pipecli *memdPipelineClient) ioLoop(client *memdClient) {
 		logDebugf("Pipeline client ioLoop started with no parent pipeline")
 		pipecli.lock.Unlock()
 
-		err := client.Close()
+		err := client.closeWithReason(memdCloseReason{planned: true, description: "pipeline closed"})
 		if err != nil {
 			logErrorf("Failed to close client for shut down ioLoop (%s)", err)
 		}
@@ -188,7 +188,7 @@ func (pipecli *memdPipelineClient) ioLoop(client *memdClient) {
 				// we already did shut down, and the watcher should already be
 				// cleaning up. If the error was ErrMemdClientClosed then client either
 				// did shutdown or is gracefully shutting down.
-				err := client.Close()
+				err := client.closeWithReason(memdCloseReason{description: "write failed", err: err})
 				if err != nil {
 					logErrorf("Pipeline client `%s/%p` failed to shut down errored client socket (%s)", pipecli.address, pipecli, err)
 				}
@@ -216,6 +216,8 @@ func (pipecli *memdPipelineClient) ioLoop(client *memdClient) {
 }
 
 func (pipecli *memdPipelineClient) Run() {
+	// Counts consecutive attempts since the connection was last established.
+	attempt := 0
 	for {
 		logDebugf("Pipeline Client `%s/%p` preparing for new client loop", pipecli.address, pipecli)
 		atomic.StoreUint32(&pipecli.state, uint32(EndpointStateConnecting))
@@ -231,28 +233,27 @@ func (pipecli *memdPipelineClient) Run() {
 		}
 
 		logDebugf("Pipeline Client `%s/%p` retrieving new client connection for parent %p", pipecli.address, pipecli, pipeline)
+		attempt++
 		wait := make(chan clientWait, 1)
-		go func() {
-			client, err := pipeline.getClientFn(pipecli.cancelDialSig)
+		go func(attempt int) {
+			client, err := pipeline.getClientFn(pipecli.cancelDialSig, attempt)
 			wait <- clientWait{
 				client: client,
 				err:    err,
 			}
-		}()
+		}(attempt)
 
 		cli := <-wait
 		if cli.err != nil {
 			atomic.StoreUint32(&pipecli.state, uint32(EndpointStateDisconnected))
 			pipecli.lock.Lock()
-			if pipecli.parent != nil && !errors.Is(cli.err, ErrShutdown) {
-				// If we know that we're shutting then don't log the error, it isn't unexpected.
-				logWarnf("Pipeline Client %p failed to bootstrap: %s", pipecli, cli.err)
-			}
+			// The dialer has already logged the failure.
 			pipecli.connectError = cli.err
 			pipecli.lock.Unlock()
 			continue
 		}
 
+		attempt = 0
 		pipecli.lock.Lock()
 		pipecli.connectError = nil
 		pipecli.lock.Unlock()

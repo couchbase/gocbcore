@@ -113,6 +113,11 @@ func (config *routeConfig) DebugString() string {
 	return buffer.String()
 }
 
+// revisionString formats the config's revision as epoch.rev.
+func (config *routeConfig) revisionString() string {
+	return fmt.Sprintf("%d.%d", config.revEpoch, config.revID)
+}
+
 func (config *routeConfig) IsValid() bool {
 	if (len(config.kvServerList.SSLEndpoints) == 0 || len(config.mgmtEpList.SSLEndpoints) == 0) &&
 		(len(config.kvServerList.NonSSLEndpoints) == 0 || len(config.mgmtEpList.NonSSLEndpoints) == 0) {

@@ -75,6 +75,19 @@ type memdClient struct {
 	canonicalAddress atomic.Value                             // Used for server.endpoint & server.port dispatch span atts
 
 	gracefulCloseTriggered uint32
+
+	// bucket is empty for cluster-level (GCCCP) connections.
+	bucket string
+	// inTopology reports whether the node is in the current topology.
+	inTopology func() bool
+
+	// The following should be guarded by lock.
+	// readyAt is when the connection became ready for operations, zero until then.
+	readyAt time.Time
+	// closeReason is set by whoever first decides to close the connection.
+	closeReason *memdCloseReason
+	// readErr is the error that stopped the read loop.
+	readErr error
 }
 
 type memdClientTelemetryAttrs struct {
@@ -90,7 +103,9 @@ type dcpBuffer struct {
 }
 
 type memdClientProps struct {
-	ClientID string
+	ClientID   string
+	Bucket     string // Empty for cluster-level (GCCCP) connections.
+	InTopology func() bool
 
 	DCPQueueSize         int
 	CompressionMinSize   int
@@ -117,6 +132,9 @@ func newMemdClient(props memdClientProps, conn memdConn, breakerCfg CircuitBreak
 		compressionMinRatio:  props.CompressionMinRatio,
 		compressionMinSize:   props.CompressionMinSize,
 		disableDecompression: props.DisableDecompression,
+
+		bucket:     props.Bucket,
+		inTopology: props.InTopology,
 	}
 
 	if client.zombieLogger != nil {
@@ -131,6 +149,81 @@ func newMemdClient(props memdClientProps, conn memdConn, breakerCfg CircuitBreak
 
 	client.run()
 	return &client
+}
+
+// markReady records that the connection is ready for operations, so its end will be logged, and calls onReady.  It
+// returns false, without calling onReady, if the connection has already closed.  onReady runs under the lock that the
+// read loop takes when the connection ends, meaning anything onReady logs comes before the end is logged.
+func (client *memdClient) markReady(onReady func()) bool {
+	client.lock.Lock()
+	defer client.lock.Unlock()
+
+	if client.closed {
+		return false
+	}
+
+	client.readyAt = time.Now()
+	onReady()
+	return true
+}
+
+// setCloseReason records why the connection is being closed.  Only the first reason is kept.
+func (client *memdClient) setCloseReason(reason memdCloseReason) {
+	client.lock.Lock()
+	defer client.lock.Unlock()
+
+	if client.closeReason == nil {
+		client.closeReason = &reason
+	}
+}
+
+// closeWithReason records why the connection is being closed, then closes it.
+func (client *memdClient) closeWithReason(reason memdCloseReason) error {
+	client.setCloseReason(reason)
+	return client.Close()
+}
+
+// readError returns the error that stopped the read loop, or nil if it is still reading.
+func (client *memdClient) readError() error {
+	client.lock.Lock()
+	defer client.lock.Unlock()
+
+	return client.readErr
+}
+
+func (client *memdClient) connDetails() memdConnDetails {
+	return memdConnDetails{
+		remoteAddress: client.Address(),
+		localAddress:  client.LocalAddress(),
+		connID:        client.connID,
+		bucket:        client.bucket,
+		useTLS:        memdConnTLSState(client.conn) != nil,
+	}
+}
+
+// closeReasonLocked works out how the connection ended, when the read loop stops.  Must be called with lock held.
+func (client *memdClient) closeReasonLocked() memdCloseReason {
+	if client.closeReason != nil {
+		return *client.closeReason
+	}
+
+	if client.closed {
+		// Closed by the SDK without a recorded reason.
+		return memdCloseReason{
+			planned:     true,
+			description: "closed by the SDK",
+		}
+	}
+
+	if errors.Is(client.readErr, io.EOF) {
+		return memdCloseReason{
+			description: "closed by server",
+		}
+	}
+
+	return memdCloseReason{
+		err: client.readErr,
+	}
 }
 
 func (client *memdClient) SupportsFeature(feature memd.HelloFeature) bool {
@@ -480,7 +573,10 @@ func (client *memdClient) resolveRequest(resp *memdQResponse) {
 		if errors.Is(err, ErrMemdAuthStale) {
 			logDebugf("Routing callback intercepted auth stale error, closing client %s", client.loggerID())
 			go func() {
-				err := client.Close()
+				err := client.closeWithReason(memdCloseReason{
+					description: "server reported stale authentication credentials",
+					err:         ErrMemdAuthStale,
+				})
 				if err != nil {
 					logDebugf("Failed to shutdown memdclient (%s) on auth stale: %s", client.loggerID(), err)
 				}
@@ -540,8 +636,9 @@ func (client *memdClient) run() {
 			if err != nil {
 				client.lock.Lock()
 				if !client.closed {
-					logWarnf("%p memdClient read failure on conn `%v` : %v", client, client.connID, err)
+					logDebugf("%p memdClient read failure on conn `%v` : %v", client, client.connID, err)
 				}
+				client.readErr = err
 				client.lock.Unlock()
 				break
 			}
@@ -615,6 +712,9 @@ func (client *memdClient) run() {
 		opDrainErr := io.EOF
 
 		client.lock.Lock()
+		endedAt := time.Now()
+		readyAt := client.readyAt
+		closeReason := client.closeReasonLocked()
 		if !client.closed {
 			client.closed = true
 			client.lock.Unlock()
@@ -655,6 +755,11 @@ func (client *memdClient) run() {
 		})
 
 		<-client.connReleasedNotify
+
+		// A connection that never became ready was a failed connection attempt, which the dialer logs.
+		if !readyAt.IsZero() {
+			logMemdConnEnded(client.connDetails(), endedAt.Sub(readyAt), closeReason, client.inTopology())
+		}
 
 		close(client.closeNotify)
 	}()

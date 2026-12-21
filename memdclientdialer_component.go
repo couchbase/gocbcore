@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -180,9 +182,20 @@ func (mcc *memdClientDialerComponent) RemoveBootstrapFailHandler(handler memdBoo
 	mcc.bootstrapFailHandlersLock.Unlock()
 }
 
-func (mcc *memdClientDialerComponent) SlowDialMemdClient(cancelSig <-chan struct{}, address routeEndpoint, tlsConfig *dynTLSConfig,
-	getAuth func() (AuthProvider, error), authMechanisms []AuthMechanism, postCompleteHandler postCompleteErrorHandler,
-	serverRequestHandler serverRequestHandler) (*memdClient, error) {
+// SlowDialMemdClient opens and bootstraps a KV connection.  attempt counts consecutive attempts since the connection was
+// last established, starting at 1.  inTopology reports whether the node is in the current topology, and is used for as
+// long as the connection is open.
+func (mcc *memdClientDialerComponent) SlowDialMemdClient(
+	cancelSig <-chan struct{},
+	address routeEndpoint,
+	attempt int,
+	inTopology func() bool,
+	tlsConfig *dynTLSConfig,
+	getAuth func() (AuthProvider, error),
+	authMechanisms []AuthMechanism,
+	postCompleteHandler postCompleteErrorHandler,
+	serverRequestHandler serverRequestHandler,
+) (*memdClient, error) {
 	mcc.serverFailuresLock.Lock()
 	failureTime := mcc.serverFailures[address.Address]
 	mcc.serverFailuresLock.Unlock()
@@ -198,8 +211,23 @@ func (mcc *memdClientDialerComponent) SlowDialMemdClient(cancelSig <-chan struct
 		}
 	}
 
-	deadline := time.Now().Add(mcc.kvConnectTimeout)
-	client, err := mcc.dialMemdClient(cancelSig, address, deadline, postCompleteHandler, tlsConfig, serverRequestHandler)
+	start := time.Now()
+	deadline := start.Add(mcc.kvConnectTimeout)
+	details := memdConnDetails{
+		remoteAddress: address.Address,
+		bucket:        mcc.bootstrapProps.Bucket,
+		useTLS:        mcc.usesTLS(address, tlsConfig),
+	}
+	logFailure := func(stage memdConnStage, err error) {
+		if isMemdConnectAbandoned(cancelSig, err) {
+			return
+		}
+		logMemdConnectFailed(details, attempt, time.Since(start), stage, err, inTopology(),
+			mcc.serverWaitTimeout)
+	}
+
+	client, err := mcc.dialMemdClient(cancelSig, address, deadline, postCompleteHandler,
+		tlsConfig, serverRequestHandler, inTopology)
 	if err != nil {
 		if !errors.Is(err, ErrRequestCanceled) {
 			mcc.serverFailuresLock.Lock()
@@ -207,8 +235,20 @@ func (mcc *memdClientDialerComponent) SlowDialMemdClient(cancelSig <-chan struct
 			mcc.serverFailuresLock.Unlock()
 		}
 
+		stage := memdConnStageTCP
+		if dialErr, ok := errors.AsType[*memdDialError](err); ok {
+			stage = dialErr.Stage
+			if dialErr.LocalAddress != "" {
+				details.localAddress = dialErr.LocalAddress
+			}
+		}
+		logFailure(stage, err)
+
 		return nil, err
 	}
+
+	details.localAddress = client.LocalAddress()
+	details.connID = client.ConnID()
 
 	handleBootstrapError := func(err error) {
 		closeErr := client.Close()
@@ -239,32 +279,93 @@ func (mcc *memdClientDialerComponent) SlowDialMemdClient(cancelSig <-chan struct
 	auth, err := getAuth()
 	if err != nil {
 		handleBootstrapError(err)
+		logFailure(memdConnStageAuth, err)
 		return nil, err
 	}
 
+	var stage memdConnStage
 	bClient := newMemdBootstrapClient(client, cancelSig)
 	if mcc.dcpBootstrapProps == nil {
-		err = mcc.bootstrap(bClient, deadline, authMechanisms, auth)
+		stage, err = mcc.bootstrap(bClient, deadline, authMechanisms, auth)
 	} else {
-		err = mcc.dcpBootstrap(newDCPBootstrapClient(bClient), deadline, authMechanisms, auth)
+		stage, err = mcc.dcpBootstrap(newDCPBootstrapClient(bClient), deadline, authMechanisms, auth)
+	}
+	logConnected := func() {
+		logMemdConnected(details, memdConnTLSState(client.conn), attempt, time.Since(start))
+	}
+	if err == nil && !client.markReady(logConnected) {
+		// The connection closed after bootstrap completed but before it could be used.
+		err = client.readError()
+		if err == nil {
+			err = io.EOF
+		}
 	}
 	if err != nil {
+		cause := memdConnectFailureCause(err, client.readError())
+
 		handleBootstrapError(err)
+		logFailure(stage, cause)
 		return nil, err
 	}
 
 	return client, nil
 }
 
-func (mcc *memdClientDialerComponent) dialMemdClient(cancelSig <-chan struct{}, address routeEndpoint, deadline time.Time,
-	postCompleteHandler postCompleteErrorHandler, dynTls *dynTLSConfig, serverRequestHandler serverRequestHandler) (*memdClient, error) {
+// memdConnectFailureCause returns the error to log for a failed bootstrap, given readErr, the error that stopped the
+// read loop.  If the connection itself failed underneath bootstrap, e.g. with a TLS alert rejecting the client
+// certificate, bootstrap only sees the connection closing and the read error is the root cause.  A response from the
+// server, such as NO_ACCESS, is kept even if the socket was reset afterwards.
+func memdConnectFailureCause(err, readErr error) error {
+	if readErr != nil && !errors.Is(readErr, io.EOF) && isMemdConnClosedError(err) {
+		return readErr
+	}
+
+	return err
+}
+
+// isMemdConnClosedError reports whether a bootstrap request failed because the connection closed under it.  Requests
+// in flight fail with io.EOF, later ones with ErrMemdClientClosed, and a write to the closed socket with a socket
+// error, which a TLS connection returns as a bare net.ErrClosed.
+func isMemdConnClosedError(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, ErrMemdClientClosed) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+
+	_, ok := errors.AsType[*net.OpError](err)
+	return ok
+}
+
+// isMemdConnectAbandoned reports whether a connection attempt ended because the SDK gave up on it, rather than failing.
+func isMemdConnectAbandoned(cancelSig <-chan struct{}, err error) bool {
+	select {
+	case <-cancelSig:
+		return true
+	default:
+	}
+
+	return errors.Is(err, ErrRequestCanceled) || errors.Is(err, ErrForcedReconnect) || errors.Is(err, ErrShutdown)
+}
+
+func (mcc *memdClientDialerComponent) usesTLS(address routeEndpoint, dynTls *dynTLSConfig) bool {
+	return dynTls != nil && !(mcc.noTLSSeedNode && address.IsSeedNode)
+}
+
+func (mcc *memdClientDialerComponent) dialMemdClient(
+	cancelSig <-chan struct{},
+	address routeEndpoint,
+	deadline time.Time,
+	postCompleteHandler postCompleteErrorHandler,
+	dynTls *dynTLSConfig,
+	serverRequestHandler serverRequestHandler,
+	inTopology func() bool,
+) (*memdClient, error) {
 	// Copy the tls configuration since we need to provide the hostname for each
 	// server that we connect to so that the certificate can be validated properly.
 	var tlsConfig *tls.Config
-	if dynTls != nil && !(mcc.noTLSSeedNode && address.IsSeedNode) {
+	if mcc.usesTLS(address, dynTls) {
 		srvTLSConfig, err := dynTls.MakeForAddr(address.Address)
 		if err != nil {
-			return nil, err
+			return nil, &memdDialError{Stage: memdConnStageTLS, InnerError: err}
 		}
 
 		tlsConfig = srvTLSConfig
@@ -296,6 +397,8 @@ func (mcc *memdClientDialerComponent) dialMemdClient(cancelSig <-chan struct{}, 
 	client := newMemdClient(
 		memdClientProps{
 			ClientID:             mcc.clientID,
+			Bucket:               mcc.bootstrapProps.Bucket,
+			InTopology:           inTopology,
 			DCPQueueSize:         mcc.dcpQueueSize,
 			DisableDecompression: mcc.disableDecompression,
 			CompressionMinRatio:  mcc.compressionMinRatio,
@@ -313,73 +416,75 @@ func (mcc *memdClientDialerComponent) dialMemdClient(cancelSig <-chan struct{}, 
 	return client, err
 }
 
+// dcpBootstrap returns the stage that failed, or on success the last stage completed.
 func (mcc *memdClientDialerComponent) dcpBootstrap(client *dcpBootstrapClient, deadline time.Time,
-	authMechanisms []AuthMechanism, authProvider AuthProvider) error {
-	if err := mcc.bootstrap(client, deadline, authMechanisms, authProvider); err != nil {
-		return err
+	authMechanisms []AuthMechanism, authProvider AuthProvider) (memdConnStage, error) {
+	if stage, err := mcc.bootstrap(client, deadline, authMechanisms, authProvider); err != nil {
+		return stage, err
 	}
 
 	if err := client.ExecOpenDcpConsumer(mcc.dcpBootstrapProps.streamName, mcc.dcpBootstrapProps.openFlags, deadline); err != nil {
-		return err
+		return memdConnStageDCP, err
 	}
 
 	if err := client.ExecEnableDcpNoop(180*time.Second, deadline); err != nil {
-		return err
+		return memdConnStageDCP, err
 	}
 
 	if mcc.dcpBootstrapProps.priorityStr != "" {
 		if err := client.ExecDcpControl("set_priority", mcc.dcpBootstrapProps.priorityStr, deadline); err != nil {
-			return err
+			return memdConnStageDCP, err
 		}
 	}
 
 	if mcc.dcpBootstrapProps.useChangeStreams {
 		if err := client.ExecDcpControl("change_streams", "true", deadline); err != nil {
-			return err
+			return memdConnStageDCP, err
 		}
 	}
 
 	if mcc.dcpBootstrapProps.useExpiryOpcode {
 		if err := client.ExecDcpControl("enable_expiry_opcode", "true", deadline); err != nil {
-			return err
+			return memdConnStageDCP, err
 		}
 	}
 
 	if mcc.dcpBootstrapProps.useStreamID {
 		if err := client.ExecDcpControl("enable_stream_id", "true", deadline); err != nil {
-			return err
+			return memdConnStageDCP, err
 		}
 	}
 
 	if mcc.dcpBootstrapProps.useOSOBackfill {
 		if err := client.ExecDcpControl("enable_out_of_order_snapshots", "true_with_seqno_advanced", deadline); err != nil {
-			return err
+			return memdConnStageDCP, err
 		}
 	}
 
 	if mcc.dcpBootstrapProps.backfillOrderStr != "" {
 		if err := client.ExecDcpControl("backfill_order", mcc.dcpBootstrapProps.backfillOrderStr, deadline); err != nil {
-			return err
+			return memdConnStageDCP, err
 		}
 	}
 
 	if !mcc.dcpBootstrapProps.disableBufferAcknowledgement {
 		if err := client.ExecEnableDcpBufferAck(mcc.dcpBootstrapProps.bufferSize, deadline); err != nil {
-			return err
+			return memdConnStageDCP, err
 		}
 	}
 
 	if mcc.dcpBootstrapProps.maxMarkerVersion == MaxSnapshotMarkerVersionV2_2 {
 		if err := client.ExecSetMaxMarkerVersion(2, 2, deadline); err != nil {
-			return err
+			return memdConnStageDCP, err
 		}
 	}
 
-	return client.ExecEnableDcpClientEnd(deadline)
+	return memdConnStageDCP, client.ExecEnableDcpClientEnd(deadline)
 }
 
+// bootstrap returns the stage that failed, or on success the last stage completed.
 func (mcc *memdClientDialerComponent) bootstrap(client bootstrapClient, deadline time.Time,
-	authMechanisms []AuthMechanism, authProvider AuthProvider) error {
+	authMechanisms []AuthMechanism, authProvider AuthProvider) (memdConnStage, error) {
 	logDebugf("Memdclient %s Fetching cluster client data", client.LoggerID())
 
 	bucket := mcc.bootstrapProps.Bucket
@@ -389,7 +494,7 @@ func (mcc *memdClientDialerComponent) bootstrap(client bootstrapClient, deadline
 	helloCh, err := client.ExecHello(clientInfoStr, features, deadline)
 	if err != nil {
 		logDebugf("Memdclient %s Failed to execute HELLO (%v)", client.LoggerID(), err)
-		return err
+		return memdConnStageHello, err
 	}
 
 	errMapCh, err := client.ExecGetErrorMap(2, deadline)
@@ -401,6 +506,24 @@ func (mcc *memdClientDialerComponent) bootstrap(client bootstrapClient, deadline
 	var listMechsCh chan SaslListMechsCompleted
 	var completedAuthCh chan error
 	var continueAuthCh chan bool
+
+	// Requests are sent before the earlier ones are answered, so if sending one fails, e.g. because the connection
+	// closed, an earlier stage may not have completed either.  Wait for the earlier stages, and report the first one
+	// that failed.  The deadline and cancellation bound these waits.
+	helloReceived := false
+	sendFailed := func(stage memdConnStage, err error) (memdConnStage, error) {
+		if !helloReceived {
+			if helloResp := <-helloCh; helloResp.Err != nil {
+				return memdConnStageHello, helloResp.Err
+			}
+		}
+		if stage == memdConnStageSelectBucket && completedAuthCh != nil {
+			if authErr := <-completedAuthCh; authErr != nil {
+				return memdConnStageAuth, authErr
+			}
+		}
+		return stage, err
+	}
 
 	// For mTLS (CertificateAuthenticator), authMechanisms may be empty
 	var firstAuthMethod authFunc
@@ -427,7 +550,7 @@ func (mcc *memdClientDialerComponent) bootstrap(client bootstrapClient, deadline
 		completedAuthCh, continueAuthCh, err = firstAuthMethod()
 		if err != nil {
 			logDebugf("Memdclient %s Failed to execute auth (%v)", client.LoggerID(), err)
-			return err
+			return sendFailed(memdConnStageAuth, err)
 		}
 	}
 
@@ -440,7 +563,7 @@ func (mcc *memdClientDialerComponent) bootstrap(client bootstrapClient, deadline
 			selectCh, err = client.ExecSelectBucket([]byte(bucket), deadline)
 			if err != nil {
 				logDebugf("Memdclient %s Failed to execute select bucket (%v)", client.LoggerID(), err)
-				return err
+				return sendFailed(memdConnStageSelectBucket, err)
 			}
 		}
 		if atomic.LoadUint32(&mcc.configApplied) == 0 {
@@ -454,10 +577,12 @@ func (mcc *memdClientDialerComponent) bootstrap(client bootstrapClient, deadline
 		selectCh, configCh = mcc.continueAfterAuth(client, bucket, continueAuthCh, deadline)
 	}
 
+	lastStage := memdConnStageHello
 	helloResp := <-helloCh
+	helloReceived = true
 	if helloResp.Err != nil {
 		logDebugf("Memdclient %s Failed to hello with server (%v)", client.LoggerID(), helloResp.Err)
-		return helloResp.Err
+		return memdConnStageHello, helloResp.Err
 	}
 
 	if errMapCh != nil {
@@ -487,17 +612,17 @@ func (mcc *memdClientDialerComponent) bootstrap(client bootstrapClient, deadline
 			logDebugf("Memdclient %s Failed to perform auth against server (%v)", client.LoggerID(), authErr)
 			if errors.Is(authErr, ErrRequestCanceled) {
 				// There's no point in us trying different mechanisms if something has cancelled bootstrapping.
-				return authErr
+				return memdConnStageAuth, authErr
 			} else if errors.Is(authErr, ErrAuthenticationFailure) {
 				// If there's only one auth mechanism then we can just fail.
 				if len(authMechanisms) == 1 {
-					return authErr
+					return memdConnStageAuth, authErr
 				}
 				// If the server supports the mechanism we've tried then this auth error can't be due to an unsupported
 				// mechanism.
 				for _, mech := range serverAuthMechanisms {
 					if mech == authMechanisms[0] {
-						return authErr
+						return memdConnStageAuth, authErr
 					}
 				}
 
@@ -512,7 +637,7 @@ func (mcc *memdClientDialerComponent) bootstrap(client bootstrapClient, deadline
 				found, mech, authMechanisms = findNextAuthMechanism(authMechanisms, serverAuthMechanisms)
 				if !found {
 					logDebugf("Memdclient %s Failed to authenticate, all options exhausted", client.LoggerID())
-					return authErr
+					return memdConnStageAuth, authErr
 				}
 
 				logDebugf("Memdclient %s Retrying authentication with found supported mechanism: %s", client.LoggerID(), mech)
@@ -520,19 +645,19 @@ func (mcc *memdClientDialerComponent) bootstrap(client bootstrapClient, deadline
 				if nextAuthFunc == nil {
 					// This can't really happen but just in case it somehow does.
 					logInfof("Memdclient `%p` Failed to authenticate, no available credentials", client)
-					return authErr
+					return memdConnStageAuth, authErr
 				}
 				completedAuthCh, continueAuthCh, err = nextAuthFunc()
 				if err != nil {
 					logDebugf("Memdclient %s Failed to execute auth (%v)", client.LoggerID(), err)
-					return err
+					return memdConnStageAuth, err
 				}
 				if continueAuthCh == nil {
 					if bucket != "" {
 						selectCh, err = client.ExecSelectBucket([]byte(bucket), deadline)
 						if err != nil {
 							logDebugf("Memdclient %s Failed to execute select bucket (%v)", client.LoggerID(), err)
-							return err
+							return sendFailed(memdConnStageSelectBucket, err)
 						}
 					}
 					if atomic.LoadUint32(&mcc.configApplied) == 0 {
@@ -552,19 +677,21 @@ func (mcc *memdClientDialerComponent) bootstrap(client bootstrapClient, deadline
 
 				logDebugf("Memdclient %s Failed to perform auth against server (%v)", client.LoggerID(), authErr)
 				if errors.Is(authErr, ErrAuthenticationFailure) || errors.Is(err, ErrRequestCanceled) {
-					return authErr
+					return memdConnStageAuth, authErr
 				}
 			}
 		}
 		logDebugf("Memdclient %s Authenticated successfully", client.LoggerID())
+		lastStage = memdConnStageAuth
 	}
 
 	if selectCh != nil {
 		selectErr := <-selectCh
 		if selectErr != nil {
 			logDebugf("Memdclient %s Failed to perform select bucket against server (%v)", client.LoggerID(), selectErr)
-			return selectErr
+			return memdConnStageSelectBucket, selectErr
 		}
+		lastStage = memdConnStageSelectBucket
 	}
 
 	if configCh != nil {
@@ -587,7 +714,7 @@ func (mcc *memdClientDialerComponent) bootstrap(client bootstrapClient, deadline
 	logDebugf("Memdclient %s Client Features: %+v", client.LoggerID(), features)
 	logDebugf("Memdclient %s Server Features: %+v", client.LoggerID(), helloResp.SrvFeatures)
 
-	return nil
+	return lastStage, nil
 }
 
 func (mcc *memdClientDialerComponent) continueAfterAuth(client bootstrapClient, bucketName string, continueAuthCh chan bool,

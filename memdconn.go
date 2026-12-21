@@ -85,6 +85,9 @@ type memdConnWrap struct {
 	conn       *memd.Conn
 	baseConn   *wrappedReadWriteCloser
 	bufSize    int
+
+	// tlsState is nil when TLS is not in use.
+	tlsState *tls.ConnectionState
 }
 
 func (s *memdConnWrap) LocalAddr() string {
@@ -125,6 +128,30 @@ func (s *memdConnWrap) Release() {
 	s.baseConn = nil
 }
 
+// memdDialError is returned by dialMemdConn, recording how far the dial got.
+type memdDialError struct {
+	Stage memdConnStage
+	// LocalAddress is empty if TCP did not connect.
+	LocalAddress string
+	InnerError   error
+}
+
+func (e *memdDialError) Error() string {
+	return e.InnerError.Error()
+}
+
+func (e *memdDialError) Unwrap() error {
+	return e.InnerError
+}
+
+// memdConnTLSState returns the TLS state of conn, or nil if TLS is not in use.
+func memdConnTLSState(conn memdConn) *tls.ConnectionState {
+	if wrap, ok := conn.(*memdConnWrap); ok {
+		return wrap.tlsState
+	}
+	return nil
+}
+
 func dialMemdConn(ctx context.Context, ep routeEndpoint, tlsConfig *tls.Config, deadline time.Time, bufSize uint,
 	enableTCPNoDelay bool) (memdConn, error) {
 	d := net.Dialer{
@@ -137,15 +164,17 @@ func dialMemdConn(ctx context.Context, ep routeEndpoint, tlsConfig *tls.Config, 
 	baseConn, err := d.DialContext(ctx, "tcp", ep.Address)
 	if err != nil {
 		logDebugf("Failed to dial client connection for %s, dial id = %s", ep.Address, dialID)
-		return nil, err
+		return nil, &memdDialError{Stage: memdConnStageTCP, InnerError: err}
 	}
 
 	logDebugf("Dialled new client connection for %s, dial id = %s", ep.Address, dialID)
 
+	localAddr := baseConn.LocalAddr().String()
+
 	tcpConn, isTCPConn := baseConn.(*net.TCPConn)
 	if !isTCPConn || tcpConn == nil {
 		_ = baseConn.Close()
-		return nil, errCliInternalError
+		return nil, &memdDialError{Stage: memdConnStageTCP, LocalAddress: localAddr, InnerError: errCliInternalError}
 	}
 
 	err = tcpConn.SetNoDelay(enableTCPNoDelay)
@@ -154,6 +183,7 @@ func dialMemdConn(ctx context.Context, ep routeEndpoint, tlsConfig *tls.Config, 
 	}
 
 	var conn io.ReadWriteCloser = tcpConn
+	var tlsState *tls.ConnectionState
 	if tlsConfig != nil {
 		handshakeCtx, cancel := context.WithDeadline(ctx, deadline)
 		tlsConn := tls.Client(tcpConn, tlsConfig)
@@ -161,9 +191,11 @@ func dialMemdConn(ctx context.Context, ep routeEndpoint, tlsConfig *tls.Config, 
 		cancel()
 		if err != nil {
 			_ = tcpConn.Close()
-			return nil, err
+			return nil, &memdDialError{Stage: memdConnStageTLS, LocalAddress: localAddr, InnerError: err}
 		}
 
+		state := tlsConn.ConnectionState()
+		tlsState = &state
 		conn = tlsConn
 	}
 
@@ -180,8 +212,9 @@ func dialMemdConn(ctx context.Context, ep routeEndpoint, tlsConfig *tls.Config, 
 	return &memdConnWrap{
 		conn:       memd.NewConn(c),
 		baseConn:   c,
-		localAddr:  baseConn.LocalAddr().String(),
+		localAddr:  localAddr,
 		remoteAddr: ep.Address,
 		bufSize:    int(bufSize),
+		tlsState:   tlsState,
 	}, nil
 }

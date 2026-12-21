@@ -14,7 +14,9 @@ var (
 	errPipelineFull   = errors.New("pipeline is too full")
 )
 
-type memdGetClientFn func(cancelSig <-chan struct{}) (*memdClient, error)
+// memdGetClientFn makes one attempt to open a connection.  attempt counts consecutive attempts since the connection was
+// last established, starting at 1.
+type memdGetClientFn func(cancelSig <-chan struct{}, attempt int) (*memdClient, error)
 
 type newMemdPipelineOptions struct {
 	endpoint               routeEndpoint
@@ -242,6 +244,7 @@ func (pipeline *memdPipeline) GracefulClose() []*memdClient {
 	return memdClients
 }
 
+// Close shuts down the pipeline and closes its connections.  It is used when the agent closes.
 func (pipeline *memdPipeline) Close() error {
 	// Shut down all the clients
 	pipeline.clientsLock.Lock()
@@ -253,8 +256,7 @@ func (pipeline *memdPipeline) Close() error {
 	for _, pipecli := range clients {
 		client := pipecli.CloseAndTakeClient()
 		if client != nil {
-
-			err := client.Close()
+			err := client.closeWithReason(memdCloseReason{planned: true, description: "agent closing"})
 			if err != nil {
 				logErrorf("failed to shutdown memdclient: %s", err)
 				hadErrors = true
